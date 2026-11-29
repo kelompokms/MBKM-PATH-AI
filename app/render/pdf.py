@@ -285,14 +285,14 @@ def _question_section(pertanyaan: str) -> list:
 
 
 def _isi_section(section: MaterialSection, index: int) -> list:
-    """Satu bagian isi: judul bernomor, paragraf, poin, tabel, lalu jeda."""
+    """Satu bagian isi: judul bernomor, paragraf, poin, semua tabel, lalu jeda."""
     block: list = [_p(f"{index}. {section.judul}", theme.BODY)]
     for paragraph in section.paragraf:
         block.append(_p(paragraph, theme.BODY))
     for point in section.poin:
-        block.append(Paragraph(escape(point), theme.BULLET, bulletText="•"))
-    if section.tabel is not None:
-        block.extend(_spec_table(section.tabel))
+        block.append(Paragraph(_esc(point), theme.BULLET, bulletText="•"))
+    for tbl in section.semua_tabel():
+        block.extend(_spec_table(tbl))
     block.append(Spacer(1, 4))
     return block
 
@@ -364,8 +364,8 @@ def build_material_pdf(document: MaterialDocument) -> bytes:
     for index, section in enumerate(document.isi, start=1):
         story.extend(_isi_section(section, index))
 
-    if document.diagram is not None:
-        story.extend(_diagram_block(document.diagram))
+    for diag in document.semua_diagram():
+        story.extend(_diagram_block(diag))
 
     for image in document.ilustrasi:
         story.extend(_ilustrasi_block(image))

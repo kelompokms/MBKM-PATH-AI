@@ -22,6 +22,7 @@ from enum import StrEnum
 class Task(StrEnum):
     # Fitur 1 & 2
     MATERIAL_CONTENT = "material_content"
+    DEEP_RESEARCH = "deep_research"
 
     # Chatbot pendamping belajar siswa (jawaban teks langsung, tanpa PDF)
     STUDENT_CHAT = "student_chat"
@@ -65,6 +66,15 @@ TASK_SPECS: dict[Task, TaskSpec] = {
         est_out_tokens=4_000,
         max_out_tokens=16_000,
         temperature=0.4,
+    ),
+    # Perencanaan kueri & sintesis Deep Research ala Perplexity untuk materi.
+    Task.DEEP_RESEARCH: TaskSpec(
+        task=Task.DEEP_RESEARCH,
+        may_use_free=True,
+        est_in_tokens=2_000,
+        est_out_tokens=1_200,
+        max_out_tokens=2_500,
+        temperature=0.2,
     ),
     # Chatbot pendamping belajar siswa. Aman turun ke model gratis saat
     # anggaran berbayar habis karena tidak menyentuh penilaian akademik.

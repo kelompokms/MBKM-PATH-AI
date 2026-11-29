@@ -15,6 +15,7 @@ os.environ["PATH_AI_MODEL"] = "google/gemma-4-26b-a4b-it"
 os.environ["PATH_AI_MODEL_FREE"] = "google/gemma-4-26b-a4b-it:free"
 os.environ["PATH_AI_MODEL_IMAGE"] = ""
 os.environ["PATH_AI_WEB_SEARCH_ENABLED"] = "false"
+os.environ["PATH_AI_OPENROUTER_WEB_SEARCH"] = "false"
 os.environ["PATH_AI_LOG_LEVEL"] = "WARNING"
 
 import asyncio

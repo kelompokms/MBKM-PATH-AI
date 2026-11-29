@@ -178,6 +178,9 @@ class Settings(BaseSettings):
     web_search_enabled: bool = Field(
         default=True, alias="PATH_AI_WEB_SEARCH_ENABLED"
     )
+    openrouter_web_search: bool = Field(
+        default=True, alias="PATH_AI_OPENROUTER_WEB_SEARCH"
+    )
     web_search_max_results: int = Field(
         default=4, alias="PATH_AI_WEB_SEARCH_MAX_RESULTS"
     )

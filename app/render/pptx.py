@@ -54,11 +54,11 @@ def build_material_pptx(
 
     for index, section in enumerate(doc.isi, start=1):
         _add_section_slide(prs, blank, index, section)
-        if section.tabel is not None:
-            _add_table_slide(prs, blank, section.judul, section.tabel)
+        for tbl in section.semua_tabel():
+            _add_table_slide(prs, blank, section.judul, tbl)
 
-    if doc.diagram is not None:
-        _add_diagram_slide(prs, blank, doc.diagram)
+    for diag in doc.semua_diagram():
+        _add_diagram_slide(prs, blank, diag)
 
     for image in doc.ilustrasi:
         _add_illustration_slide(prs, blank, image)

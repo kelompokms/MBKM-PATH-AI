@@ -101,6 +101,14 @@ class MaterialSection(BaseModel):
     paragraf: list[str] = Field(default_factory=list)
     poin: list[str] = Field(default_factory=list)
     tabel: TableSpec | None = None
+    daftar_tabel: list[TableSpec] = Field(default_factory=list)
+
+    def semua_tabel(self) -> list[TableSpec]:
+        hasil: list[TableSpec] = []
+        if self.tabel is not None:
+            hasil.append(self.tabel)
+        hasil.extend(self.daftar_tabel)
+        return hasil
 
 
 class MaterialOutput(BaseModel):
@@ -109,7 +117,15 @@ class MaterialOutput(BaseModel):
     isi: list[MaterialSection] = Field(min_length=1)
     kesimpulan: list[str] = Field(min_length=1)
     diagram: DiagramSpec | None = None
+    diagrams: list[DiagramSpec] = Field(default_factory=list)
     ilustrasi: list[IllustrationSpec] = Field(default_factory=list)
+
+    def semua_diagram(self) -> list[DiagramSpec]:
+        hasil: list[DiagramSpec] = []
+        if self.diagram is not None:
+            hasil.append(self.diagram)
+        hasil.extend(self.diagrams)
+        return hasil
 
 
 # --------------------------------------------------------------------------- #

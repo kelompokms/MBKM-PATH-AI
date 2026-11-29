@@ -46,8 +46,16 @@ class MaterialDocument:
     kesimpulan: list[str]
     pertanyaan: str | None = None
     diagram: DiagramSpec | None = None
+    diagrams: list[DiagramSpec] = field(default_factory=list)
     ilustrasi: list[IllustrationImage] = field(default_factory=list)
     sumber: list[SumberRujukan] = field(default_factory=list)
+
+    def semua_diagram(self) -> list[DiagramSpec]:
+        hasil: list[DiagramSpec] = []
+        if self.diagram is not None:
+            hasil.append(self.diagram)
+        hasil.extend(self.diagrams)
+        return hasil
 
 
 @dataclass

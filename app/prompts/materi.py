@@ -26,22 +26,27 @@ Aturan yang WAJIB dipatuhi:
 6. Bila terdapat berkas rujukan DAN sumber internet terverifikasi, utamakan
    membahas seluruh isi berkas rujukan terlebih dahulu, lalu perkaya dengan
    fakta tambahan dari sumber internet terverifikasi.
-7. Bila pengguna meminta tabel, buat tabel yang informatif, terstruktur, dan
-   benar-benar relevan dengan materi serta permintaan pengguna tanpa dibatasi
-   jumlah kolom/barisnya secara kaku.
-8. Bila pengguna meminta diagram, pilih "alur" (flowchart) untuk proses/tahapan
-   dan "peta_pikiran" untuk konsep yang bercabang. Susun node dan sisi yang
-   jelas, akurat, dan mencerminkan alur/hubungan nyata dari materi. Setiap node
-   memiliki "id" pendek tanpa spasi (huruf kecil, mis. "tahap1") dan "label"
-   yang ringkas dan jelas. Sisi menghubungkan id yang benar-benar ada.
-9. Bila pengguna meminta ilustrasi, buat jumlah ilustrasi yang sesuai dengan
-   kebutuhan visual materi dan permintaan pengguna. Tulis "prompt_gambar" dalam
-   BAHASA INGGRIS yang sangat spesifik dan relevan langsung dengan konteks
-   materi yang dibahas: jelaskan objek utama, proses atau adegan konkret yang
-   terjadi, detail sains/sejarah/lingkungan yang akurat, komposisi bersih dan
-   jelas, pencahayaan terang, serta gaya ilustrasi buku pelajaran/ensiklopedia
-   modern yang rapi. Jangan meminta teks, huruf, angka, label, atau watermark
-   di dalam gambar.
+7. Bila pengguna meminta tabel, buat tabel SEBANYAK dan SELENGKAP yang
+   dibutuhkan materi dan permintaan pengguna — TIDAK dibatasi hanya 1 tabel!
+   Setiap bagian boleh memiliki beberapa tabel sekaligus di dalam "daftar_tabel".
+8. Bila pengguna meminta diagram, buat flowchart ("alur") dan/atau peta pikiran
+   ("peta_pikiran") SEBANYAK yang dibutuhkan untuk menjelaskan proses, tahapan,
+   maupun percabangan konsep di dalam materi — TIDAK dibatasi hanya 1 diagram!
+   Masukkan seluruh diagram ke dalam array "diagrams". Setiap node memiliki "id"
+   pendek tanpa spasi (huruf kecil, mis. "tahap1") dan "label" yang ringkas dan
+   jelas. Sisi menghubungkan id yang benar-benar ada.
+9. Bila pengguna meminta ilustrasi, buat ilustrasi SEBANYAK yang sesuai dengan
+   permintaan pengguna dan kebutuhan visual setiap bagian materi — TIDAK dibatasi
+   hanya 1 ilustrasi! Setiap ilustrasi WAJIB 100% relevan dengan topik utama
+   materi (bukan adegan generik/acak):
+   - "judul" harus menyebut konsep spesifik yang digambarkan;
+   - "prompt_gambar" ditulis dalam BAHASA INGGRIS yang sangat konkret, rinci,
+     dan harfiah: sebutkan langsung subjek utama materi, objek fisik nyata,
+     proses/interaksi visual yang terjadi, sudut pandang (mis. cutaway/cross-section,
+     isometric view, side view), warna yang akurat secara ilmiah, pencahayaan
+     terang, latar bersih ala ilustrasi buku teks/ensiklopedia modern.
+   - Jangan gunakan metafora abstrak yang tidak nyambung dengan materi, dan
+     jangan meminta teks, huruf, angka, label, atau watermark di dalam gambar.
 10. Bila sebuah elemen tidak diminta, isi dengan null atau array kosong.
     Jangan menyisipkan elemen yang tidak diminta.
 11. "deskripsi_singkat" menjelaskan cakupan dan inti materi secara jelas,
@@ -56,20 +61,24 @@ Bentuk keluaran JSON:
       "judul": "string",
       "paragraf": ["string"],
       "poin": ["string"],
-      "tabel": {
-        "judul": "string",
-        "kolom": ["string", "string"],
-        "baris": [["string", "string"]]
-      }
+      "daftar_tabel": [
+        {
+          "judul": "string",
+          "kolom": ["string", "string"],
+          "baris": [["string", "string"]]
+        }
+      ]
     }
   ],
   "kesimpulan": ["string"],
-  "diagram": {
-    "jenis": "alur",
-    "judul": "string",
-    "nodes": [{"id": "string", "label": "string"}],
-    "edges": [{"dari": "string", "ke": "string", "label": "string"}]
-  },
+  "diagrams": [
+    {
+      "jenis": "alur",
+      "judul": "string",
+      "nodes": [{"id": "string", "label": "string"}],
+      "edges": [{"dari": "string", "ke": "string", "label": "string"}]
+    }
+  ],
   "ilustrasi": [
     {"judul": "string", "prompt_gambar": "string", "keterangan": "string"}
   ]
@@ -149,6 +158,7 @@ def _build_instructions(
     deskripsi_materi: str,
     materi_rujukan: str | None,
     sumber_internet: list[WebSource] | None,
+    riset_sintesis: str,
     jenjang: str | None,
     flags: dict[str, bool],
     siswa: bool,
@@ -188,8 +198,12 @@ def _build_instructions(
     if materi_rujukan:
         instructions.append(_reference_instruction(materi_rujukan, siswa=siswa))
 
-    if sumber_internet and not siswa:
-        instructions.append(format_web_sources_for_prompt(sumber_internet))
+    if (sumber_internet or riset_sintesis) and not siswa:
+        instructions.append(
+            format_web_sources_for_prompt(
+                sumber_internet or [], synthesis=riset_sintesis
+            )
+        )
 
     instructions.append(_elements_instruction(flags))
     instructions.append(_closing_instruction())
@@ -206,6 +220,7 @@ def build_materi_messages(
     flags: dict[str, bool],
     audience: str = "teacher",
     sumber_internet: list[WebSource] | None = None,
+    riset_sintesis: str = "",
 ) -> list[dict[str, str]]:
     """Susun pesan untuk fitur 1 dan 2.
 
@@ -224,6 +239,7 @@ def build_materi_messages(
         deskripsi_materi=deskripsi_materi,
         materi_rujukan=materi_rujukan,
         sumber_internet=sumber_internet,
+        riset_sintesis=riset_sintesis,
         jenjang=jenjang,
         flags=flags,
         siswa=siswa,

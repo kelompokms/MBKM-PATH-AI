@@ -1,40 +1,69 @@
-"""Pencarian referensi dan gambar edukatif dari internet yang terverifikasi.
+"""Pencarian artikel jurnal ilmiah & web akademik terverifikasi untuk Deep Research.
 
-Seluruh tautan yang dikembalikan modul ini berasal dari API terbuka yang nyata
-(Wikipedia Indonesia/Inggris dan Wikimedia Commons) dan diverifikasi status
-aksesnya (HTTP 200) sebelum dipakai oleh model atau dicantumkan di keluaran.
-
-Dengan begitu, AI tidak pernah mengarang tautan palsu (link halusinasi), dan
-jika server sedang tidak memiliki akses internet atau penyedia lambat, modul
-ini mengembalikan daftar kosong tanpa menggagalkan proses utama.
+Sengaja TIDAK memakai Wikipedia. Sumber utama berasal dari basis data jurnal
+dan publikasi ilmiah terbuka yang nyata dan dapat diakses:
+1. **OpenAlex API (`api.openalex.org`)** — >250 juta artikel jurnal peer-reviewed
+   internasional & Indonesia (termasuk jurnal SINTA/Garuda ber-DOI) lengkap
+   dengan abstrak, nama jurnal, penulis, tahun, dan tautan DOI/penerbit.
+2. **Crossref API (`api.crossref.org`)** — registri resmi DOI jurnal ilmiah
+   dengan metadata judul, jurnal, tahun, abstrak, dan tautan DOI nyata.
+3. **DuckDuckGo Web Akademik + pembacaan halaman asli** — menyaring domain
+   Wikipedia dan memprioritaskan repositori kampus (`.ac.id`, `.edu`), jurnal,
+   dan artikel ilmiah, lalu mengekstrak isi bacaan bersihnya.
+4. **Ekstraksi anotasi `url_citation` OpenRouter** — menyaring domain Wikipedia
+   dan memverifikasi setiap tautan (HTTP 2xx) sebelum dipakai.
 """
 
 from __future__ import annotations
 
 import asyncio
-import io
+import html
 import re
 from dataclasses import dataclass
-from urllib.parse import quote
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
-from PIL import Image as PilImage
 
 from app.core.config import settings
 from app.observability.logger import get_logger
 
 logger = get_logger(__name__)
 
-_USER_AGENT = "PATH-AI/0.1 (Educational Assistant; https://ai.pathclass.app)"
+_USER_AGENT = (
+    "PATH-AI/0.2 (Educational Journal Research; mailto:support@pathclass.app)"
+)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
-_MAX_IMAGE_BYTES = 8 * 1024 * 1024
-_MIN_IMAGE_WIDTH = 300
+_DDG_LINK_RE = re.compile(
+    r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_DDG_SNIPPET_RE = re.compile(
+    r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+    re.IGNORECASE | re.DOTALL,
+)
+_BLOCKED_HOSTS = (
+    "wikipedia.org",
+    "wikimedia.org",
+    "wiktionary.org",
+    "duckduckgo.com",
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "instagram.com",
+    "facebook.com",
+)
+_MAX_HTML_BYTES = 260_000
+_MAX_PAGE_CHARS = 2_400
 
 
 @dataclass(frozen=True)
 class WebSource:
-    """Satu sumber teks dari internet yang sudah diverifikasi dapat diakses."""
+    """Satu sumber artikel jurnal/ilmiah yang sudah diverifikasi dapat diakses."""
 
     judul: str
     url: str
@@ -43,7 +72,7 @@ class WebSource:
 
 @dataclass(frozen=True)
 class WebImage:
-    """Satu gambar edukatif dari internet yang sudah diunduh & divalidasi."""
+    """Gambar cadangan terverifikasi (dipertahankan untuk kompatibilitas modul)."""
 
     judul: str
     keterangan: str
@@ -51,22 +80,63 @@ class WebImage:
     image: bytes
 
 
+def _is_blocked_url(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return any(blocked in host for blocked in _BLOCKED_HOSTS)
+
+
 def _clean_text(text: str) -> str:
-    without_tags = _HTML_TAG_RE.sub(" ", text or "")
+    unescaped = html.unescape(text or "")
+    without_tags = _HTML_TAG_RE.sub(" ", unescaped)
     return _SPACE_RE.sub(" ", without_tags).strip()
 
 
-async def _verify_url(client: httpx.AsyncClient, url: str) -> bool:
-    """Pastikan tautan benar-benar nyata dan dapat diakses (HTTP 2xx)."""
+def _extract_readable_html(raw_html: str) -> str:
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", raw_html[:_MAX_HTML_BYTES])
+    return _clean_text(cleaned)[:_MAX_PAGE_CHARS]
+
+
+def _unwrap_ddg_url(href: str) -> str:
+    raw = html.unescape(href.strip())
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parsed = urlparse(raw)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        qs = parse_qs(parsed.query)
+        target = (qs.get("uddg") or [""])[0]
+        if target:
+            return unquote(target)
+    return raw
+
+
+def _reconstruct_openalex_abstract(inverted_index: dict | None) -> str:
+    """Susun ulang abstrak artikel OpenAlex dari format inverted index."""
+    if not isinstance(inverted_index, dict) or not inverted_index:
+        return ""
+    pairs: list[tuple[int, str]] = []
+    for word, positions in inverted_index.items():
+        if not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int):
+                pairs.append((pos, str(word)))
+    pairs.sort(key=lambda item: item[0])
+    return " ".join(word for _, word in pairs)
+
+
+async def verify_url(client: httpx.AsyncClient, url: str) -> bool:
+    """Pastikan tautan nyata, bukan Wikipedia, dan dapat diakses (HTTP 2xx/3xx)."""
     if not url or not url.startswith(("https://", "http://")):
+        return False
+    if _is_blocked_url(url):
         return False
     try:
         resp = await client.head(url, follow_redirects=True)
         if 200 <= resp.status_code < 400:
             return True
-        if resp.status_code == 405:
+        if resp.status_code in {403, 405}:
             resp_get = await client.get(
-                url, headers={"Range": "bytes=0-0"}, follow_redirects=True
+                url, headers={"Range": "bytes=0-1024"}, follow_redirects=True
             )
             return 200 <= resp_get.status_code < 400
     except Exception:
@@ -74,67 +144,197 @@ async def _verify_url(client: httpx.AsyncClient, url: str) -> bool:
     return False
 
 
-async def _search_wikipedia(
-    client: httpx.AsyncClient, query: str, *, lang: str, limit: int
+async def _fetch_page_text(client: httpx.AsyncClient, url: str) -> str | None:
+    if not url.startswith(("https://", "http://")) or _is_blocked_url(url):
+        return None
+    try:
+        resp = await client.get(url, follow_redirects=True)
+        if resp.status_code != 200:
+            return None
+        content_type = resp.headers.get("content-type", "").lower()
+        if "text/html" not in content_type and "text/plain" not in content_type:
+            return None
+        return _extract_readable_html(resp.text)
+    except Exception:
+        return None
+
+
+async def _search_openalex(
+    client: httpx.AsyncClient, query: str, *, limit: int
 ) -> list[WebSource]:
-    """Cari artikel di Wikipedia (`id` atau `en`) lalu ambil ringkasannya."""
-    api_url = f"https://{lang}.wikipedia.org/w/api.php"
+    """Cari artikel jurnal peer-reviewed melalui OpenAlex API."""
     try:
         resp = await client.get(
-            api_url,
+            "https://api.openalex.org/works",
             params={
-                "action": "query",
-                "list": "search",
-                "srsearch": query,
-                "srlimit": limit,
-                "utf8": 1,
-                "format": "json",
+                "search": query,
+                "per-page": limit + 2,
+                "filter": "type:article|review|book-chapter",
+                "sort": "relevance_score:desc",
             },
         )
         if resp.status_code != 200:
             return []
-        hits = resp.json().get("query", {}).get("search", [])
+        works = resp.json().get("results") or []
     except Exception as exc:
-        logger.debug("Pencarian Wikipedia gagal", lang=lang, error=str(exc)[:120])
+        logger.debug("Pencarian OpenAlex gagal", error=str(exc)[:120])
         return []
 
-    async def fetch_summary(hit: dict) -> WebSource | None:
-        title = str(hit.get("title") or "").strip()
+    async def build_one(work: dict) -> WebSource | None:
+        title = _clean_text(str(work.get("display_name") or ""))
         if not title:
             return None
-        encoded = quote(title.replace(" ", "_"), safe="")
-        summary_url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{encoded}"
-        try:
-            s_resp = await client.get(summary_url, follow_redirects=True)
-            if s_resp.status_code != 200:
+
+        primary = work.get("primary_location") or {}
+        source_info = primary.get("source") or {}
+        journal = _clean_text(str(source_info.get("display_name") or ""))
+        year = work.get("publication_year")
+
+        doi = str(work.get("doi") or "").strip()
+        landing = str(primary.get("landing_page_url") or "").strip()
+        oa_url = str((work.get("open_access") or {}).get("oa_url") or "").strip()
+        url = oa_url or landing or doi
+        if not url.startswith(("https://", "http://")) or _is_blocked_url(url):
+            return None
+
+        abstract = _reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+        if not abstract:
+            concepts = [
+                str(c.get("display_name"))
+                for c in (work.get("concepts") or [])[:5]
+                if isinstance(c, dict) and c.get("display_name")
+            ]
+            if not concepts:
                 return None
-            data = s_resp.json()
-        except Exception:
-            return None
+            abstract = f"Topik utama artikel: {', '.join(concepts)}."
 
-        page_url = (
-            data.get("content_urls", {}).get("desktop", {}).get("page")
-            or f"https://{lang}.wikipedia.org/wiki/{encoded}"
-        )
-        extract = _clean_text(data.get("extract") or hit.get("snippet") or "")
-        if not extract:
-            return None
+        if not await verify_url(client, url):
+            if doi and doi != url and await verify_url(client, doi):
+                url = doi
+            else:
+                return None
 
-        if not await _verify_url(client, page_url):
-            return None
+        label_parts = [title]
+        meta = " ".join(p for p in (journal, f"({year})" if year else "") if p)
+        if meta:
+            label_parts.append(meta)
 
         return WebSource(
-            judul=f"{title} — Wikipedia ({lang.upper()})",
-            url=page_url,
-            ringkasan=extract[:1200],
+            judul=" — ".join(label_parts),
+            url=url,
+            ringkasan=abstract[:_MAX_PAGE_CHARS],
         )
 
-    fetched = await asyncio.gather(*(fetch_summary(h) for h in hits[:limit]))
-    return [item for item in fetched if item is not None]
+    fetched = await asyncio.gather(*(build_one(w) for w in works[: limit + 2]))
+    return [src for src in fetched if src is not None][:limit]
+
+
+async def _search_crossref(
+    client: httpx.AsyncClient, query: str, *, limit: int
+) -> list[WebSource]:
+    """Cari artikel jurnal ilmiah & DOI resmi melalui Crossref API."""
+    try:
+        resp = await client.get(
+            "https://api.crossref.org/works",
+            params={
+                "query": query,
+                "rows": limit + 2,
+                "filter": "type:journal-article",
+                "select": "DOI,title,container-title,abstract,published,URL",
+            },
+        )
+        if resp.status_code != 200:
+            return []
+        items = resp.json().get("message", {}).get("items") or []
+    except Exception as exc:
+        logger.debug("Pencarian Crossref gagal", error=str(exc)[:120])
+        return []
+
+    async def build_one(item: dict) -> WebSource | None:
+        titles = item.get("title") or []
+        title = _clean_text(str(titles[0])) if titles else ""
+        if not title:
+            return None
+
+        doi = str(item.get("DOI") or "").strip()
+        url = f"https://doi.org/{doi}" if doi else str(item.get("URL") or "").strip()
+        if not url.startswith(("https://", "http://")) or _is_blocked_url(url):
+            return None
+
+        containers = item.get("container-title") or []
+        journal = _clean_text(str(containers[0])) if containers else ""
+        date_parts = (item.get("published") or {}).get("date-parts") or [[]]
+        year = date_parts[0][0] if date_parts and date_parts[0] else ""
+
+        abstract = _clean_text(str(item.get("abstract") or ""))
+        if not abstract:
+            abstract = f"Artikel jurnal ilmiah dari {journal or 'penerbit akademik'}."
+
+        if not await verify_url(client, url):
+            return None
+
+        meta = " ".join(p for p in (journal, f"({year})" if year else "") if p)
+        judul = f"{title} — {meta}" if meta else title
+        return WebSource(judul=judul, url=url, ringkasan=abstract[:_MAX_PAGE_CHARS])
+
+    fetched = await asyncio.gather(*(build_one(i) for i in items[: limit + 2]))
+    return [src for src in fetched if src is not None][:limit]
+
+
+async def _search_duckduckgo_academic(
+    client: httpx.AsyncClient, query: str, *, limit: int
+) -> list[WebSource]:
+    """Cari artikel jurnal & repositori ilmiah lewat DuckDuckGo (tanpa Wikipedia)."""
+    academic_query = f"{query} jurnal OR artikel ilmiah -site:wikipedia.org"
+    try:
+        resp = await client.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": academic_query, "kl": "id-id"},
+            follow_redirects=True,
+        )
+        if resp.status_code != 200:
+            return []
+        body = resp.text
+    except Exception as exc:
+        logger.debug("Pencarian DuckDuckGo akademik gagal", error=str(exc)[:120])
+        return []
+
+    links = _DDG_LINK_RE.findall(body)
+    snippets = _DDG_SNIPPET_RE.findall(body)
+    candidates: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+
+    for idx, (raw_href, raw_title) in enumerate(links):
+        url = _unwrap_ddg_url(raw_href)
+        if (
+            not url.startswith(("https://", "http://"))
+            or url in seen
+            or _is_blocked_url(url)
+        ):
+            continue
+        seen.add(url)
+        title = _clean_text(raw_title)
+        snippet = _clean_text(snippets[idx]) if idx < len(snippets) else ""
+        if title:
+            candidates.append((title, url, snippet))
+        if len(candidates) >= limit + 2:
+            break
+
+    async def enrich(item: tuple[str, str, str]) -> WebSource | None:
+        title, url, snippet = item
+        page_text = await _fetch_page_text(client, url)
+        if page_text and len(page_text) >= 120:
+            return WebSource(judul=title, url=url, ringkasan=page_text)
+        if snippet and await verify_url(client, url):
+            return WebSource(judul=title, url=url, ringkasan=snippet)
+        return None
+
+    fetched = await asyncio.gather(*(enrich(c) for c in candidates))
+    return [src for src in fetched if src is not None][:limit]
 
 
 async def search_web(query: str, *, max_results: int | None = None) -> list[WebSource]:
-    """Cari referensi nyata & terverifikasi dari internet (Wikipedia ID lalu EN)."""
+    """Cari artikel jurnal ilmiah nyata & terverifikasi (OpenAlex, Crossref, DDG)."""
     if not settings.web_search_enabled:
         return []
     bersih = _clean_text(query)
@@ -147,122 +347,129 @@ async def search_web(query: str, *, max_results: int | None = None) -> list[WebS
     async with httpx.AsyncClient(
         headers={"User-Agent": _USER_AGENT}, timeout=timeout
     ) as client:
-        sources = await _search_wikipedia(client, bersih, lang="id", limit=limit)
-        if len(sources) < limit:
-            sisa = limit - len(sources)
-            extra = await _search_wikipedia(client, bersih, lang="en", limit=sisa)
-            seen_urls = {s.url for s in sources}
-            for item in extra:
-                if item.url not in seen_urls:
-                    sources.append(item)
-                    seen_urls.add(item.url)
+        oa_task = _search_openalex(client, bersih, limit=limit)
+        cr_task = _search_crossref(client, bersih, limit=max(2, limit // 2))
+        ddg_task = _search_duckduckgo_academic(client, bersih, limit=max(2, limit // 2))
+        oa_res, cr_res, ddg_res = await asyncio.gather(oa_task, cr_task, ddg_task)
 
-    return sources[:limit]
+        combined: list[WebSource] = []
+        seen: set[str] = set()
+        for src in (*oa_res, *cr_res, *ddg_res):
+            if src.url not in seen and not _is_blocked_url(src.url):
+                seen.add(src.url)
+                combined.append(src)
+
+    return combined[:limit]
 
 
-def _validate_and_normalize_image(raw: bytes) -> bytes | None:
-    """Pastikan byte benar-benar gambar valid beresolusi cukup dan siap cetak."""
-    if not raw or len(raw) > _MAX_IMAGE_BYTES:
-        return None
-    try:
-        with PilImage.open(io.BytesIO(raw)) as img:
-            width, height = img.size
-            if width < _MIN_IMAGE_WIDTH or height < 180:
-                return None
-            out = io.BytesIO()
-            img.convert("RGB").save(out, format="JPEG", quality=88)
-            return out.getvalue()
-    except Exception:
-        return None
+async def search_web_multi(
+    queries: list[str], *, max_total: int = 8
+) -> list[WebSource]:
+    """Jalankan beberapa kueri riset jurnal secara paralel (Deep Research)."""
+    if not settings.web_search_enabled or not queries:
+        return []
+
+    unique_queries = list(
+        dict.fromkeys(q.strip() for q in queries if q and q.strip())
+    )[:5]
+    per_query = max(
+        2, (max_total + len(unique_queries) - 1) // max(1, len(unique_queries))
+    )
+
+    results = await asyncio.gather(
+        *(search_web(q, max_results=per_query) for q in unique_queries),
+        return_exceptions=True,
+    )
+
+    merged: list[WebSource] = []
+    seen_urls: set[str] = set()
+    for batch in results:
+        if not isinstance(batch, list):
+            continue
+        for src in batch:
+            if src.url not in seen_urls and not _is_blocked_url(src.url):
+                seen_urls.add(src.url)
+                merged.append(src)
+                if len(merged) >= max_total:
+                    return merged
+    return merged
+
+
+async def verify_and_filter_sources(sources: list[WebSource]) -> list[WebSource]:
+    """Verifikasi daftar sumber agar hanya tautan jurnal/web aktif yang lolos."""
+    eligible = [s for s in sources if not _is_blocked_url(s.url)]
+    if not eligible:
+        return []
+    timeout = httpx.Timeout(settings.web_search_timeout, connect=4.0)
+    async with httpx.AsyncClient(
+        headers={"User-Agent": _USER_AGENT}, timeout=timeout
+    ) as client:
+        checks = await asyncio.gather(*(verify_url(client, s.url) for s in eligible))
+    return [src for src, ok in zip(eligible, checks, strict=True) if ok]
+
+
+def extract_openrouter_citations(raw: dict | None) -> list[WebSource]:
+    """Ambil daftar `url_citation` nyata dari respons OpenRouter (non-Wikipedia)."""
+    if not isinstance(raw, dict):
+        return []
+    choices = raw.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return []
+    message = choices[0].get("message") or {}
+    annotations = message.get("annotations") or []
+
+    sources: list[WebSource] = []
+    seen: set[str] = set()
+    for item in annotations:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "url_citation":
+            continue
+        cit = item.get("url_citation") or {}
+        url = str(cit.get("url") or "").strip()
+        if (
+            not url.startswith(("https://", "http://"))
+            or url in seen
+            or _is_blocked_url(url)
+        ):
+            continue
+        seen.add(url)
+        title = _clean_text(str(cit.get("title") or urlparse(url).netloc))
+        content = _clean_text(str(cit.get("content") or ""))
+        sources.append(WebSource(judul=title or url, url=url, ringkasan=content[:1200]))
+    return sources
 
 
 async def search_web_image(
     query: str, *, judul: str = "", keterangan: str = ""
 ) -> WebImage | None:
-    """Cari 1 gambar edukatif nyata dari Wikimedia Commons yang valid & dapat diakses."""
-    if not settings.web_search_enabled:
-        return None
-    bersih = _clean_text(query)
-    if len(bersih) < 3:
-        return None
-
-    timeout = httpx.Timeout(settings.web_search_timeout, connect=4.0)
-    api_url = "https://commons.wikimedia.org/w/api.php"
-
-    try:
-        async with httpx.AsyncClient(
-            headers={"User-Agent": _USER_AGENT}, timeout=timeout
-        ) as client:
-            resp = await client.get(
-                api_url,
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrnamespace": 6,  # File: namespace
-                    "gsrsearch": f"{bersih} filetype:bitmap",
-                    "gsrlimit": 5,
-                    "prop": "imageinfo",
-                    "iiprop": "url|mime|size",
-                    "iiurlwidth": 1200,
-                    "format": "json",
-                },
-            )
-            if resp.status_code != 200:
-                return None
-            pages = resp.json().get("query", {}).get("pages", {})
-            if not isinstance(pages, dict):
-                return None
-
-            for page in pages.values():
-                infos = page.get("imageinfo") or []
-                if not infos:
-                    continue
-                info = infos[0]
-                mime = str(info.get("mime") or "").lower()
-                if mime not in {"image/jpeg", "image/png", "image/webp"}:
-                    continue
-                img_url = info.get("thumburl") or info.get("url")
-                page_url = info.get("descriptionurl") or img_url
-                if not img_url or not page_url:
-                    continue
-
-                img_resp = await client.get(img_url, follow_redirects=True)
-                if img_resp.status_code != 200:
-                    continue
-
-                normalized = await asyncio.to_thread(
-                    _validate_and_normalize_image, img_resp.content
-                )
-                if not normalized:
-                    continue
-
-                raw_title = str(page.get("title") or "").removeprefix("File:")
-                return WebImage(
-                    judul=judul or raw_title,
-                    keterangan=keterangan or f"Ilustrasi: {judul or raw_title}",
-                    url=page_url,
-                    image=normalized,
-                )
-    except Exception as exc:
-        logger.debug("Pencarian gambar web gagal", query=bersih[:60], error=str(exc)[:120])
-
+    """Tidak mengambil gambar dari Wikipedia/Wikimedia; ilustrasi memakai model gambar AI."""
     return None
 
 
-def format_web_sources_for_prompt(sources: list[WebSource]) -> str:
-    """Format daftar sumber internet terverifikasi untuk disisipkan ke prompt LLM."""
-    if not sources:
+def format_web_sources_for_prompt(
+    sources: list[WebSource], *, synthesis: str = ""
+) -> str:
+    """Format hasil Deep Research artikel jurnal + tautan terverifikasi untuk prompt LLM."""
+    if not sources and not synthesis:
         return ""
     lines = [
-        "--- AWAL SUMBER INTERNET TERVERIFIKASI ---",
-        "Seluruh tautan di bawah ini nyata dan sudah diverifikasi dapat diakses.",
-        "Jangan mengarang tautan lain di luar daftar ini.",
+        "--- AWAL HASIL DEEP RESEARCH ARTIKEL JURNAL & ILMIAH TERVERIFIKASI ---",
+        "Seluruh sumber di bawah ini adalah artikel jurnal/ilmiah nyata yang sudah "
+        "diverifikasi dapat diakses (bukan Wikipedia).",
+        "Gunakan temuan, data, dan contoh konkretnya untuk memperkaya materi.",
+        "DILARANG mengarang tautan URL lain di luar daftar ini.",
         "",
     ]
+    if synthesis.strip():
+        lines.append("RANGKUMAN TEMUAN RISET JURNAL:")
+        lines.append(synthesis.strip())
+        lines.append("")
     for idx, src in enumerate(sources, start=1):
         lines.append(f"[{idx}] {src.judul}")
         lines.append(f"URL: {src.url}")
-        lines.append(f"Ringkasan: {src.ringkasan}")
+        if src.ringkasan:
+            lines.append(f"Abstrak/Isi: {src.ringkasan}")
         lines.append("")
-    lines.append("--- AKHIR SUMBER INTERNET TERVERIFIKASI ---")
+    lines.append("--- AKHIR HASIL DEEP RESEARCH ARTIKEL JURNAL & ILMIAH TERVERIFIKASI ---")
     return "\n".join(lines)

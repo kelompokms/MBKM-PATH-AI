@@ -82,12 +82,18 @@ _FREE_TOGGLE_TASKS = frozenset(
     {
         Task.STUDENT_CHAT,
         Task.MATERIAL_CONTENT,
+        Task.DEEP_RESEARCH,
         Task.DOC_CHUNK_SUMMARY,
         Task.DOC_SYNTHESIS,
         Task.PAIR_JUDGE,
         Task.AI_DETECT,
     }
 )
+
+
+def is_prefer_free_active() -> bool:
+    """True bila konteks async saat ini sedang memakai toggle model gratis."""
+    return _PREFER_FREE.get()
 
 
 @contextmanager

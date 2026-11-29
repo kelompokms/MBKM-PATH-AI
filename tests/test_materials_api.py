@@ -475,27 +475,30 @@ async def test_generate_menyertakan_sumber_internet_dan_gambar_web(
     client: httpx.AsyncClient, model_palsu, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.flows import materials as materials_flow
-    from app.ingest.web import WebImage, WebSource
+    from app.flows.research import DeepResearchResult
+    from app.ingest.web import WebSource
 
-    async def fake_search_web(query: str, **kwargs):
-        return [
-            WebSource(
-                judul="Fotosintesis — Wikipedia (ID)",
-                url="https://id.wikipedia.org/wiki/Fotosintesis",
-                ringkasan="Fotosintesis mengubah cahaya matahari menjadi energi kimia.",
-            )
-        ]
+    captured_image_prompts: list[str] = []
 
-    async def fake_search_web_image(query: str, **kwargs):
-        return WebImage(
-            judul="Kloroplas",
-            keterangan="Diagram kloroplas dari Wikimedia",
-            url="https://commons.wikimedia.org/wiki/File:Chloroplast.png",
-            image=_png(),
+    async def fake_deep_research(**kwargs):
+        return DeepResearchResult(
+            sintesis="Fotosintesis mengubah energi cahaya menjadi energi kimia glukosa.",
+            sumber=[
+                WebSource(
+                    judul="Photosynthesis Mechanisms — Journal of Plant Biology (2024)",
+                    url="https://doi.org/10.1000/j.plantbio.2024.01",
+                    ringkasan="Fotosintesis mengubah cahaya matahari menjadi energi kimia.",
+                )
+            ],
+            kueri=["fotosintesis tumbuhan hijau jurnal", "photosynthesis mechanism journal"],
         )
 
-    monkeypatch.setattr(materials_flow, "search_web", fake_search_web)
-    monkeypatch.setattr(materials_flow, "search_web_image", fake_search_web_image)
+    async def fake_image(*, prompt, owner, aspect="16:9"):
+        captured_image_prompts.append(prompt)
+        return _png()
+
+    monkeypatch.setattr(materials_flow, "run_deep_research", fake_deep_research)
+    monkeypatch.setattr(llm, "generate_image", fake_image)
 
     response = await client.post(
         "/v1/materials/generate",
@@ -503,6 +506,7 @@ async def test_generate_menyertakan_sumber_internet_dan_gambar_web(
         data={
             "judul": "Fotosintesis",
             "deskripsi_materi": "Materi lengkap fotosintesis",
+            "jenjang": "SMP kelas VII",
             "kombinasi": "true",
             "cari_internet": "true",
             "format_keluaran": "pptx",
@@ -512,7 +516,98 @@ async def test_generate_menyertakan_sumber_internet_dan_gambar_web(
     job = await tunggu_job(client, response.json()["job_id"])
     assert job["status"] == "done", job
     urls = [item["url"] for item in job["result"]["sumber"]]
-    assert "https://id.wikipedia.org/wiki/Fotosintesis" in urls
-    assert "https://commons.wikimedia.org/wiki/File:Chloroplast.png" in urls
+    assert "https://doi.org/10.1000/j.plantbio.2024.01" in urls
+    assert job["result"]["kueri_riset"] == [
+        "fotosintesis tumbuhan hijau jurnal",
+        "photosynthesis mechanism journal",
+    ]
+    # Pastikan Seedream dipanggil dengan konteks penuh materi (judul + jenjang).
+    assert captured_image_prompts
+    assert "Fotosintesis" in captured_image_prompts[0]
+    assert "SMP kelas VII" in captured_image_prompts[0]
     # 6 slide isi + 1 slide Sumber & Referensi
     assert job["result"]["jumlah_slide"] == 7
+
+
+async def test_generate_mendukung_banyak_tabel_diagram_dan_ilustrasi(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Satu materi boleh memiliki banyak tabel, banyak diagram, dan banyak ilustrasi."""
+    kaya = {
+        "judul": "Fotosintesis Lengkap",
+        "deskripsi_singkat": "Materi mendalam dengan banyak tabel, diagram, dan ilustrasi.",
+        "isi": [
+            {
+                "judul": "Tahapan Reaksi",
+                "paragraf": ["Fotosintesis terdiri dari reaksi terang dan reaksi gelap."],
+                "poin": ["Reaksi terang di tilakoid", "Reaksi gelap di stroma"],
+                "daftar_tabel": [
+                    {
+                        "judul": "Tabel 1: Reaksi Terang vs Gelap",
+                        "kolom": ["Aspek", "Reaksi Terang", "Reaksi Gelap"],
+                        "baris": [["Tempat", "Tilakoid", "Stroma"]],
+                    },
+                    {
+                        "judul": "Tabel 2: Faktor Pembatas",
+                        "kolom": ["Faktor", "Pengaruh"],
+                        "baris": [["Cahaya", "Mempercepat reaksi terang"]],
+                    },
+                ],
+            }
+        ],
+        "kesimpulan": ["Fotosintesis menghasilkan glukosa dan oksigen."],
+        "diagrams": [
+            {
+                "jenis": "alur",
+                "judul": "Flowchart Reaksi Terang",
+                "nodes": [{"id": "a", "label": "Foton"}, {"id": "b", "label": "ATP"}],
+                "edges": [{"dari": "a", "ke": "b"}],
+            },
+            {
+                "jenis": "peta_pikiran",
+                "judul": "Peta Konsep Faktor Fotosintesis",
+                "nodes": [
+                    {"id": "f", "label": "Faktor"},
+                    {"id": "c", "label": "Cahaya"},
+                ],
+                "edges": [{"dari": "f", "ke": "c"}],
+            },
+        ],
+        "ilustrasi": [
+            {
+                "judul": "Kloroplas",
+                "prompt_gambar": "Scientific cross-section of a plant chloroplast",
+                "keterangan": "Struktur kloroplas.",
+            },
+            {
+                "judul": "Stomata Daun",
+                "prompt_gambar": "Microscopic educational illustration of leaf stomata",
+                "keterangan": "Pertukaran gas pada stomata.",
+            },
+        ],
+    }
+
+    async def fake_structured(*, task, messages, owner, schema, **_):
+        return schema.model_validate(kaya), _fake_completion()
+
+    async def fake_image(*, prompt, owner, aspect="16:9"):
+        return _png()
+
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(llm, "generate_image", fake_image)
+
+    response = await client.post(
+        "/v1/materials/generate",
+        headers=HEADERS,
+        data={
+            "judul": "Fotosintesis Lengkap",
+            "kombinasi": "true",
+            "cari_internet": "false",
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    assert job["result"]["elemen"]["tabel"] == 2
+    assert job["result"]["elemen"]["diagram"] == 2
+    assert job["result"]["elemen"]["ilustrasi"] == 2
