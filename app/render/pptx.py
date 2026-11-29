@@ -18,7 +18,7 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
-from app.domain.documents import IllustrationImage, MaterialDocument
+from app.domain.documents import IllustrationImage, MaterialDocument, SumberRujukan
 from app.domain.schemas import DiagramSpec, MaterialSection, TableSpec
 
 PPTX_MEDIA_TYPE = (
@@ -65,6 +65,9 @@ def build_material_pptx(
 
     if doc.kesimpulan:
         _add_conclusion_slide(prs, blank, doc.kesimpulan)
+
+    if doc.sumber:
+        _add_sources_slide(prs, blank, doc.sumber)
 
     _add_slide_numbers(prs)
 
@@ -382,17 +385,20 @@ def _add_illustration_slide(
     top = Inches(1.55) + int((max_h - img_h) / 2)
     slide.shapes.add_picture(png_buf, left, top, width=img_w, height=img_h)
 
-    if image.keterangan:
+    if image.keterangan or image.sumber_url:
         cap = slide.shapes.add_textbox(
-            _MARGIN_X, Inches(6.4), _CONTENT_W, Inches(0.55)
+            _MARGIN_X, Inches(6.4), _CONTENT_W, Inches(0.6)
         )
         tf = cap.text_frame
         tf.word_wrap = True
         p = tf.paragraphs[0]
         p.alignment = PP_ALIGN.CENTER
-        p.text = image.keterangan
+        teks_ket = image.keterangan or image.judul
+        if image.sumber_url:
+            teks_ket = f"{teks_ket} (Sumber: {image.sumber_url})"
+        p.text = teks_ket
         p.font.name = _FONT
-        p.font.size = Pt(13)
+        p.font.size = Pt(12)
         p.font.italic = True
         p.font.color.rgb = _MUTED
 
@@ -427,6 +433,36 @@ def _add_conclusion_slide(
         p.font.size = Pt(18)
         p.font.color.rgb = _INK
         p.space_after = Pt(12)
+
+
+def _add_sources_slide(
+    prs: Any, layout: Any, sumber: list[SumberRujukan]
+) -> None:
+    """Slide daftar tautan sumber terverifikasi (clickable hyperlink)."""
+    slide = prs.slides.add_slide(layout)
+    _add_header(slide, "Sumber & Referensi", subtitle="Tautan terverifikasi")
+
+    box = slide.shapes.add_textbox(_MARGIN_X, Inches(1.55), _CONTENT_W, Inches(5.2))
+    tf = box.text_frame
+    tf.word_wrap = True
+
+    for idx, item in enumerate(sumber):
+        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+        p.space_after = Pt(10)
+
+        r_title = p.add_run()
+        r_title.text = f"{idx + 1}. {item.judul}\n"
+        r_title.font.name = _FONT
+        r_title.font.size = Pt(14)
+        r_title.font.bold = True
+        r_title.font.color.rgb = _INK
+
+        r_link = p.add_run()
+        r_link.text = item.url
+        r_link.font.name = _FONT
+        r_link.font.size = Pt(12)
+        r_link.font.color.rgb = _ACCENT
+        r_link.hyperlink.address = item.url
 
 
 def _add_slide_numbers(prs: Any) -> None:

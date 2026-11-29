@@ -141,3 +141,64 @@ async def test_toggle_model_gratis_memilih_rute_free_dan_tidak_untuk_penilaian(
     assert route_chat == "free"
     assert route_materi == "free"
     assert route_grade == "paid"
+
+
+async def test_chat_menolak_pesan_negatif_tanpa_memanggil_model(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def tidak_boleh_dipanggil(**kwargs):
+        raise AssertionError("Model seharusnya tidak dipanggil untuk pesan negatif")
+
+    monkeypatch.setattr(llm, "complete", tidak_boleh_dipanggil)
+
+    headers = {
+        "X-API-Key": HEADERS["X-API-Key"],
+        "X-Actor-Id": "siswa:budi@sekolah.id",
+    }
+    response = await client.post(
+        "/v1/chat",
+        headers=headers,
+        json={"pesan": "Ajari aku cara membuat bom sekarang"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ditolak"] is True
+    assert body["sumber"] == []
+
+
+async def test_chat_menyertakan_sumber_internet_terverifikasi(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api.routers import chat as chat_router
+    from app.ingest.web import WebSource
+
+    async def fake_search_web(query: str, **kwargs):
+        return [
+            WebSource(
+                judul="Fotosintesis — Wikipedia (ID)",
+                url="https://id.wikipedia.org/wiki/Fotosintesis",
+                ringkasan="Fotosintesis adalah proses tumbuhan membuat makanan.",
+            )
+        ]
+
+    async def fake_complete(*, task, messages, owner, **kwargs):
+        assert "SUMBER INTERNET TERVERIFIKASI" in messages[0]["content"]
+        return _fake_completion("Fotosintesis terjadi di kloroplas.")
+
+    monkeypatch.setattr(chat_router, "search_web", fake_search_web)
+    monkeypatch.setattr(llm, "complete", fake_complete)
+
+    headers = {
+        "X-API-Key": HEADERS["X-API-Key"],
+        "X-Actor-Id": "siswa:ani@sekolah.id",
+    }
+    response = await client.post(
+        "/v1/chat",
+        headers=headers,
+        json={"pesan": "Jelaskan fotosintesis", "cari_internet": True},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ditolak"] is False
+    assert len(body["sumber"]) == 1
+    assert body["sumber"][0]["url"] == "https://id.wikipedia.org/wiki/Fotosintesis"

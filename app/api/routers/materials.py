@@ -127,6 +127,10 @@ async def explain_material(
     kombinasi: bool = Form(
         default=False, description="Menyalakan tabel+diagram+ilustrasi"
     ),
+    cari_internet: bool = Form(
+        default=True,
+        description="Cari referensi & gambar edukatif nyata dari internet (bawaan: true)",
+    ),
     gunakan_model_gratis: bool = Form(
         default=False,
         description="Toggle: true untuk memakai model gratis, false untuk token berbayar",
@@ -151,6 +155,7 @@ async def explain_material(
         diagram=diagram,
         ilustrasi=ilustrasi,
         kombinasi=kombinasi,
+        cari_internet=cari_internet,
     )
 
     return await _start(
@@ -188,6 +193,10 @@ async def generate_material(
         default="pdf",
         description="Format berkas hasil: pdf (bawaan) atau pptx (PowerPoint)",
     ),
+    cari_internet: bool = Form(
+        default=True,
+        description="Cari referensi & gambar edukatif nyata dari internet (bawaan: true)",
+    ),
     gunakan_model_gratis: bool = Form(
         default=False,
         description="Toggle: true untuk memakai model gratis, false untuk token berbayar",
@@ -207,6 +216,7 @@ async def generate_material(
         ilustrasi=ilustrasi,
         kombinasi=kombinasi,
         format_keluaran=format_keluaran,
+        cari_internet=cari_internet,
     )
 
     return await _start(

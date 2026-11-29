@@ -35,6 +35,7 @@ async def get_job(job_id: str, caller: CallerDep) -> dict[str, object]:
             "content": {
                 "application/pdf": {},
                 "application/json": {},
+                "application/zip": {},
                 EXCEL_MEDIA_TYPE: {},
                 PPTX_MEDIA_TYPE: {},
             }
@@ -103,6 +104,12 @@ def _pilih_berkas(job: Job, format: str) -> tuple[Path, str]:
     if diminta in {"pptx", "ppt"} and jenis != PPTX_MEDIA_TYPE:
         raise JobNotReady(
             "Job ini tidak menghasilkan berkas PowerPoint (PPTX).",
+            details={"jenis_tersedia": jenis},
+        )
+
+    if diminta == "zip" and jenis != "application/zip":
+        raise JobNotReady(
+            "Job ini tidak menghasilkan berkas ZIP.",
             details={"jenis_tersedia": jenis},
         )
 

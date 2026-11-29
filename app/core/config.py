@@ -174,6 +174,17 @@ class Settings(BaseSettings):
     max_request_mb: int = Field(default=50, alias="PATH_AI_MAX_REQUEST_MB")
     cors_origins: str = Field(default="", alias="PATH_AI_CORS_ORIGINS")
 
+    # --- Pencarian internet -------------------------------------------------
+    web_search_enabled: bool = Field(
+        default=True, alias="PATH_AI_WEB_SEARCH_ENABLED"
+    )
+    web_search_max_results: int = Field(
+        default=4, alias="PATH_AI_WEB_SEARCH_MAX_RESULTS"
+    )
+    web_search_timeout: float = Field(
+        default=8.0, alias="PATH_AI_WEB_SEARCH_TIMEOUT"
+    )
+
     # --- OCR ----------------------------------------------------------------
     tesseract_cmd: str | None = Field(default=None, alias="TESSERACT_CMD")
 

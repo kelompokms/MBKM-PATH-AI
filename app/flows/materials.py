@@ -22,11 +22,13 @@ from app.core.llm import Completion, llm
 from app.core.naming import slugify
 from app.core.tasks import Task
 from app.core.tokens import truncate_to_tokens
-from app.domain.documents import IllustrationImage, MaterialDocument
+from app.domain.documents import IllustrationImage, MaterialDocument, SumberRujukan
 from app.domain.schemas import IllustrationSpec, MaterialOutput
 from app.ingest.documents import extract_document
 from app.ingest.vision import buat_pembaca
+from app.ingest.web import WebSource, search_web, search_web_image
 from app.jobs import Job, JobState, job_store
+from app.observability.ledger import ledger
 from app.observability.logger import get_logger
 from app.prompts.materi import build_materi_messages
 from app.render.pdf import build_material_pdf, pdf_page_count
@@ -56,6 +58,8 @@ class MaterialRequest:
     audience: str = "teacher"
     # Format berkas keluaran: "pdf" (bawaan) atau "pptx" (khusus /generate).
     format_keluaran: Literal["pdf", "pptx"] = "pdf"
+    # Cari sumber & gambar edukatif nyata dari internet sebagai pengayaan.
+    cari_internet: bool = True
 
 
 def resolve_flags(request: MaterialRequest) -> dict[str, bool]:
@@ -93,13 +97,15 @@ def _enforce_flags(output: MaterialOutput, flags: dict[str, bool]) -> MaterialOu
 async def _reference_text(
     path: Path | None, text: str | None = None, *, owner: str
 ) -> str | None:
-    """Teks materi rujukan, dari berkas atau dari teks yang dikirim langsung.
+    """Baca seluruh isi berkas rujukan terlebih dahulu; hanya dibatasi anggaran token.
 
     Dua jalur ini menghasilkan hal yang sama. Berkas dipakai saat pengajar
     mengunggah materi; teks langsung dipakai saat backend mengirim ulang
-    materi yang sudah dibaca sebelumnya, sehingga berkas yang sama tidak
-    perlu diunggah pada setiap pertanyaan pelajar.
+    materi yang sudah dibaca sebelumnya.
     """
+    remaining = await ledger.remaining(owner)
+    token_cap = max(settings.max_reference_tokens, remaining // 2)
+
     if path is not None:
         document = await extract_document(path, vision_reader=buat_pembaca(owner))
         isi = document.text.strip()
@@ -108,29 +114,62 @@ async def _reference_text(
                 "Berkas materi rujukan tidak menghasilkan teks. Bila berkas "
                 "berupa hasil pindai, pastikan gambar terbaca jelas."
             )
-        return truncate_to_tokens(isi, settings.max_reference_tokens)
+        return truncate_to_tokens(isi, token_cap)
 
     if text and text.strip():
-        return truncate_to_tokens(text.strip(), settings.max_reference_tokens)
+        return truncate_to_tokens(text.strip(), token_cap)
 
     return None
 
 
-async def _render_illustrations(
-    output: MaterialOutput, owner: str
-) -> list[IllustrationImage]:
-    """Buat ilustrasi secara paralel, lalu buang yang gagal.
+async def _search_material_web(request: MaterialRequest) -> list[WebSource]:
+    """Cari referensi nyata dari internet untuk memperkaya materi pengajar."""
+    if not request.cari_internet or request.audience == "student":
+        return []
+    query_parts = [
+        p.strip()
+        for p in (request.judul, request.pertanyaan, request.deskripsi_materi)
+        if p and p.strip()
+    ]
+    if not query_parts:
+        return []
+    query = " ".join(query_parts[:2])[:200]
+    return await search_web(query)
 
-    Kegagalan satu ilustrasi tidak menggagalkan yang lain maupun dokumen:
-    hasil yang gagal hanya menghasilkan `None` yang disaring di akhir.
+
+async def _render_illustrations(
+    output: MaterialOutput,
+    owner: str,
+    *,
+    cari_internet: bool = True,
+) -> list[IllustrationImage]:
+    """Siapkan ilustrasi yang sesuai konteks: cari gambar edukatif nyata dari
+    internet lebih dulu (jika aktif), lalu gunakan model gambar AI bila belum
+    ditemukan. Kegagalan satu ilustrasi tidak menggagalkan dokumen.
     """
-    if not output.ilustrasi or not settings.model_image:
+    if not output.ilustrasi:
         return []
 
     semaphore = asyncio.Semaphore(_MAX_ILLUSTRATION_CONCURRENCY)
 
     async def one(spec: IllustrationSpec) -> IllustrationImage | None:
         async with semaphore:
+            if cari_internet:
+                query = spec.judul or spec.prompt_gambar[:100]
+                web_img = await search_web_image(
+                    query, judul=spec.judul, keterangan=spec.keterangan
+                )
+                if web_img is not None:
+                    return IllustrationImage(
+                        judul=web_img.judul,
+                        keterangan=web_img.keterangan,
+                        image=web_img.image,
+                        sumber_url=web_img.url,
+                    )
+
+            if not settings.model_image:
+                return None
+
             gambar = await llm.generate_image(
                 prompt=spec.prompt_gambar, owner=owner
             )
@@ -160,6 +199,7 @@ async def _request_material(
     request: MaterialRequest,
     flags: dict[str, bool],
     reference: str | None,
+    web_sources: list[WebSource],
     owner: str,
 ) -> tuple[MaterialOutput, Completion]:
     """Minta model menyusun materi, lalu buang elemen yang tidak diminta."""
@@ -168,6 +208,7 @@ async def _request_material(
         judul=request.judul,
         deskripsi_materi=request.deskripsi_materi,
         materi_rujukan=reference,
+        sumber_internet=web_sources,
         jenjang=request.jenjang,
         flags=flags,
         audience=request.audience,
@@ -181,10 +222,33 @@ async def _request_material(
     return _enforce_flags(output, flags), completion
 
 
+def _collect_sources(
+    web_sources: list[WebSource], images: list[IllustrationImage]
+) -> list[SumberRujukan]:
+    """Gabungkan tautan sumber teks & gambar yang terverifikasi tanpa duplikat."""
+    seen: set[str] = set()
+    hasil: list[SumberRujukan] = []
+    for src in web_sources:
+        if src.url not in seen:
+            seen.add(src.url)
+            hasil.append(SumberRujukan(judul=src.judul, url=src.url))
+    for img in images:
+        if img.sumber_url and img.sumber_url not in seen:
+            seen.add(img.sumber_url)
+            hasil.append(
+                SumberRujukan(
+                    judul=f"Gambar: {img.judul or 'Wikimedia Commons'}",
+                    url=img.sumber_url,
+                )
+            )
+    return hasil
+
+
 def _build_document(
     request: MaterialRequest,
     output: MaterialOutput,
     images: list[IllustrationImage],
+    sumber: list[SumberRujukan],
 ) -> MaterialDocument:
     """Rakit dokumen siap cetak. Judul dari pengajar menang atas judul model."""
     return MaterialDocument(
@@ -195,6 +259,7 @@ def _build_document(
         kesimpulan=output.kesimpulan,
         diagram=output.diagram,
         ilustrasi=images,
+        sumber=sumber,
     )
 
 
@@ -246,6 +311,9 @@ def _build_result(
             "diagram_diminta": flags["diagram"],
             "ilustrasi_diminta": flags["ilustrasi"],
         },
+        "sumber": [
+            {"judul": item.judul, "url": item.url} for item in document.sumber
+        ],
         "model": completion.response.model,
         "degraded": completion.degraded,
     }
@@ -295,23 +363,33 @@ async def run_material_job(
     flags = resolve_flags(request)
 
     await job_store.update(
-        job.id, progress=8, message="Membaca berkas materi rujukan."
+        job.id, progress=8, message="Membaca seluruh isi berkas materi rujukan."
     )
     reference = await _reference_text(
         request.materi_path, request.materi_text, owner=owner
     )
 
     await job_store.update(
-        job.id, progress=25, message="Menyusun materi dengan AI."
+        job.id, progress=18, message="Mencari referensi tambahan dari internet."
     )
-    output, completion = await _request_material(request, flags, reference, owner)
+    web_sources = await _search_material_web(request)
+
+    await job_store.update(
+        job.id, progress=28, message="Menyusun materi dengan AI."
+    )
+    output, completion = await _request_material(
+        request, flags, reference, web_sources, owner
+    )
 
     await job_store.update(
         job.id, progress=62, message="Menyiapkan diagram dan ilustrasi."
     )
-    images = await _render_illustrations(output, owner)
+    images = await _render_illustrations(
+        output, owner, cari_internet=request.cari_internet
+    )
 
-    document = _build_document(request, output, images)
+    sumber = _collect_sources(web_sources, images)
+    document = _build_document(request, output, images, sumber)
 
     if request.format_keluaran == "pptx":
         await job_store.update(

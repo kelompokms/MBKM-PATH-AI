@@ -118,6 +118,51 @@ def test_persentase_tertinggi_per_siswa() -> None:
     report = finalize(3, pairs, low=0.25, high=0.75)
 
     assert report.tertinggi == [90.0, 90.0, 30.0]
+
+
+def test_sorotan_menemukan_bagian_mirip_dan_menghasilkan_pdf() -> None:
+    from app.domain.documents import PlagiarismEvidenceDocument, PlagiarismHighlight
+    from app.domain.similarity import build_pairs, find_matched_spans
+    from app.render.pdf import build_plagiarism_evidence_pdf
+
+    texts = [
+        "Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari.",
+        "Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari dan air.",
+        "Kerajaan Majapahit berdiri di Jawa Timur pada akhir abad ketiga belas.",
+    ]
+    pairs = build_pairs(texts, shingle_size=5)
+    report = finalize(len(texts), pairs, low=0.25, high=0.75)
+    spans = find_matched_spans(texts, report, low=0.25, shingle_size=5)
+
+    assert spans[0]
+    assert spans[0][0].partner_index == 1
+    assert spans[1]
+    assert spans[1][0].partner_index == 0
+    assert spans[2] == []
+
+    doc = PlagiarismEvidenceDocument(
+        pengajar="Ratna",
+        mata_pelajaran="Biologi",
+        kelas="VII A",
+        tugas="UH 1",
+        nama_siswa="Ani Pratiwi",
+        email_siswa="ani@sekolah.id",
+        persentase_tertinggi=report.tertinggi[0],
+        paling_mirip_dengan="Budi Santoso",
+        teks_asli=texts[0],
+        sorotan=[
+            PlagiarismHighlight(
+                start=s.start,
+                end=s.end,
+                mitra_nama="Budi Santoso",
+                mitra_email="budi@sekolah.id",
+                persentase=s.partner_persentase,
+            )
+            for s in spans[0]
+        ],
+    )
+    pdf_bytes = build_plagiarism_evidence_pdf(doc)
+    assert pdf_bytes.startswith(b"%PDF")
     assert report.pasangan_tertinggi == [1, 0, 1]
     # Matriks simetris.
     assert report.matriks[0][1] == report.matriks[1][0] == 0.9

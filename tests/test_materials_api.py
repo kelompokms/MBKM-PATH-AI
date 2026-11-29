@@ -469,3 +469,50 @@ async def test_generate_format_pptx_menghasilkan_presentasi(
     )
     assert pdf_req.status_code == 409
     assert "tidak menghasilkan berkas PDF" in pdf_req.json()["error"]["message"]
+
+
+async def test_generate_menyertakan_sumber_internet_dan_gambar_web(
+    client: httpx.AsyncClient, model_palsu, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.flows import materials as materials_flow
+    from app.ingest.web import WebImage, WebSource
+
+    async def fake_search_web(query: str, **kwargs):
+        return [
+            WebSource(
+                judul="Fotosintesis — Wikipedia (ID)",
+                url="https://id.wikipedia.org/wiki/Fotosintesis",
+                ringkasan="Fotosintesis mengubah cahaya matahari menjadi energi kimia.",
+            )
+        ]
+
+    async def fake_search_web_image(query: str, **kwargs):
+        return WebImage(
+            judul="Kloroplas",
+            keterangan="Diagram kloroplas dari Wikimedia",
+            url="https://commons.wikimedia.org/wiki/File:Chloroplast.png",
+            image=_png(),
+        )
+
+    monkeypatch.setattr(materials_flow, "search_web", fake_search_web)
+    monkeypatch.setattr(materials_flow, "search_web_image", fake_search_web_image)
+
+    response = await client.post(
+        "/v1/materials/generate",
+        headers=HEADERS,
+        data={
+            "judul": "Fotosintesis",
+            "deskripsi_materi": "Materi lengkap fotosintesis",
+            "kombinasi": "true",
+            "cari_internet": "true",
+            "format_keluaran": "pptx",
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    urls = [item["url"] for item in job["result"]["sumber"]]
+    assert "https://id.wikipedia.org/wiki/Fotosintesis" in urls
+    assert "https://commons.wikimedia.org/wiki/File:Chloroplast.png" in urls
+    # 6 slide isi + 1 slide Sumber & Referensi
+    assert job["result"]["jumlah_slide"] == 7

@@ -405,9 +405,16 @@ async def test_kemiripan_menghasilkan_laporan(
     ani = next(s for s in hasil["siswa"] if "Ani" in s["nama"])
     assert ani["persentase_kemiripan"] > 0
 
-    excel = await client.get(f"/v1/jobs/{job['job_id']}/artifact", headers=HEADERS)
-    assert excel.content.startswith(b"PK")
-    assert "spreadsheetml" in excel.headers["content-type"]
+    paket = await client.get(f"/v1/jobs/{job['job_id']}/artifact", headers=HEADERS)
+    assert paket.content.startswith(b"PK")
+    assert paket.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(paket.content)) as arsip:
+        daftar = arsip.namelist()
+        assert any(nama.endswith(".xlsx") for nama in daftar)
+        bukti_pdfs = [nama for nama in daftar if nama.startswith("bukti/") and nama.endswith(".pdf")]
+        assert len(bukti_pdfs) == 3
+        for nama_pdf in bukti_pdfs:
+            assert arsip.read(nama_pdf).startswith(b"%PDF")
 
 
 async def test_kemiripan_butuh_minimal_dua_siswa(
@@ -447,10 +454,20 @@ async def test_indikasi_ai_menghasilkan_laporan(
     assert len(hasil["siswa"]) == 3
     assert all(0 <= s["persentase_indikasi_ai"] <= 100 for s in hasil["siswa"])
     assert all(s["band"] in {"Rendah", "Sedang", "Tinggi"} for s in hasil["siswa"])
+    assert all("file_bukti" in s and s["file_bukti"].startswith("bukti/") for s in hasil["siswa"])
     assert "bukan bukti" in hasil["disclaimer"]
 
-    pdf = await client.get(f"/v1/jobs/{job['job_id']}/artifact", headers=HEADERS)
-    assert pdf.content.startswith(b"%PDF")
+    paket = await client.get(f"/v1/jobs/{job['job_id']}/artifact", headers=HEADERS)
+    assert paket.content.startswith(b"PK")
+    assert paket.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(paket.content)) as arsip:
+        daftar = arsip.namelist()
+        assert "laporan-indikasi-ai.pdf" in daftar
+        assert arsip.read("laporan-indikasi-ai.pdf").startswith(b"%PDF")
+        bukti_pdfs = [n for n in daftar if n.startswith("bukti/") and n.endswith(".pdf")]
+        assert len(bukti_pdfs) == 3
+        for nama_pdf in bukti_pdfs:
+            assert arsip.read(nama_pdf).startswith(b"%PDF")
 
 
 async def test_kolom_wajib_kosong_ditolak(
@@ -727,16 +744,22 @@ async def test_kemiripan_dari_berkas_per_siswa(
     assert job["status"] == "done", job
 
     isi = await client.get(f"/v1/jobs/{job['job_id']}/artifact", headers=HEADERS)
-    semua = _buka_rekap(isi.content)
+    assert isi.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(isi.content)) as arsip:
+        excel_name = next(n for n in arsip.namelist() if n.endswith(".xlsx"))
+        semua = _buka_rekap(arsip.read(excel_name))
+        bukti_names = set(arsip.namelist())
+
     assert len(semua) == 1
     lembar = semua["Analisa Plagiasi  Siswa"]
 
     assert lembar["A4"].value == "Pengajar : Ratna Kusumawardani"
-    assert [lembar.cell(row=10, column=kolom).value for kolom in range(1, 5)] == [
+    assert [lembar.cell(row=10, column=kolom).value for kolom in range(1, 6)] == [
         "No",
         "Nama Siswa",
         "Email",
         "Presentase Plagiasi",
+        "File",
     ]
 
     persentase = [lembar.cell(row=baris, column=4).value for baris in (11, 12, 13)]
@@ -744,6 +767,13 @@ async def test_kemiripan_dari_berkas_per_siswa(
     assert all(0 <= nilai <= 100 for nilai in persentase)
     # Ani dan Citra menulis jawaban yang mirip, jadi ada angka di atas nol.
     assert max(persentase) > 0
+
+    for baris in (11, 12, 13):
+        sel_file = lembar.cell(row=baris, column=5)
+        assert isinstance(sel_file.value, str) and sel_file.value.startswith("bukti/")
+        assert sel_file.value in bukti_names
+        assert sel_file.hyperlink is not None
+        assert sel_file.hyperlink.target == sel_file.value
 
 
 async def test_jumlah_berkas_dan_identitas_harus_sama(

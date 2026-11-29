@@ -21,15 +21,27 @@ from __future__ import annotations
 
 import asyncio
 import json
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import settings
 from app.core.errors import InvalidRequest
 from app.core.llm import llm
+from app.core.naming import slugify
 from app.core.tasks import Task
-from app.domain.aidetect import HeuristicResult, analyze, band_for
-from app.domain.documents import ReportDocument
+from app.domain.aidetect import (
+    AiSuspiciousSpan,
+    HeuristicResult,
+    analyze,
+    band_for,
+    find_ai_suspicious_spans,
+)
+from app.domain.documents import (
+    AiUsageEvidenceDocument,
+    AiUsageHighlight,
+    ReportDocument,
+)
 from app.domain.models import BatchIngest, StudentSubmission
 from app.domain.schemas import AiDetectDraft
 from app.ingest.batch import JawabanMasuk, muat_jawaban
@@ -37,16 +49,22 @@ from app.ingest.vision import buat_pembaca
 from app.jobs import Job, JobState, job_store
 from app.observability.logger import get_logger
 from app.prompts.indikasi import build_indikasi_messages
-from app.render.pdf import build_report_pdf, pdf_page_count
+from app.render.pdf import (
+    build_ai_usage_evidence_pdf,
+    build_report_pdf,
+    pdf_page_count,
+)
 
 logger = get_logger(__name__)
 
+ZIP_MEDIA_TYPE = "application/zip"
+
 JUDUL_LAPORAN = "Pemeriksaan Penggunaan AI pada Jawaban Siswa"
 
-KOLOM_LAPORAN = ["No", "Email", "Nama", "Persentase Indikasi Penggunaan AI"]
-LEBAR_KOLOM = [0.07, 0.31, 0.30, 0.32]
+KOLOM_LAPORAN = ["No", "Email", "Nama", "Indikasi AI", "File Bukti"]
+LEBAR_KOLOM = [0.06, 0.25, 0.23, 0.18, 0.28]
 KOLOM_TENGAH = [0, 3]
-KOLOM_KECIL = [1]
+KOLOM_KECIL = [1, 4]
 
 # Seberapa jauh model boleh menyimpang dari angka heuristik.
 _SELISIH_MAKS = 12.0
@@ -311,16 +329,29 @@ def _build_deskripsi(stats: _IndicationStats) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _report_rows(outcomes: list[Indication]) -> list[list[str]]:
+def _nama_berkas_bukti(nomor: int, nama: str) -> str:
+    return f"bukti/{nomor:03d}_{slugify(nama, fallback='siswa')}.pdf"
+
+
+def _report_rows(
+    outcomes: list[Indication], berkas_bukti: list[str]
+) -> list[list[str]]:
     return [
-        [str(item.nomor), item.email, item.nama, f"{item.persentase:.2f}%"]
-        for item in outcomes
+        [
+            str(item.nomor),
+            item.email,
+            item.nama,
+            f"{item.persentase:.2f}% ({item.band})",
+            berkas_bukti[idx],
+        ]
+        for idx, item in enumerate(outcomes)
     ]
 
 
 def _build_report(
     context: IndicationContext,
     outcomes: list[Indication],
+    berkas_bukti: list[str],
     deskripsi: list[str],
 ) -> ReportDocument:
     return ReportDocument(
@@ -331,7 +362,7 @@ def _build_report(
         tugas=context.judul_tugas,
         deskripsi=deskripsi,
         kolom=KOLOM_LAPORAN,
-        baris=_report_rows(outcomes),
+        baris=_report_rows(outcomes, berkas_bukti),
         lebar_kolom=LEBAR_KOLOM,
         kolom_tengah=KOLOM_TENGAH,
         kolom_kecil=KOLOM_KECIL,
@@ -339,10 +370,63 @@ def _build_report(
     )
 
 
+def _build_evidence_pdfs(
+    context: IndicationContext,
+    submissions: list[StudentSubmission],
+    outcomes: list[Indication],
+    berkas_bukti: list[str],
+    sorotan_per_siswa: list[list[AiSuspiciousSpan]],
+) -> list[tuple[str, bytes]]:
+    """Susun berkas PDF bukti ber-highlight kalimat dicurigai AI per siswa."""
+    hasil: list[tuple[str, bytes]] = []
+    for idx, (siswa, item) in enumerate(zip(submissions, outcomes, strict=True)):
+        highlights = [
+            AiUsageHighlight(
+                start=s.start,
+                end=s.end,
+                skor=s.skor,
+                tingkat=s.tingkat,
+                alasan=s.alasan,
+            )
+            for s in sorotan_per_siswa[idx]
+        ]
+        doc = AiUsageEvidenceDocument(
+            pengajar=context.pengajar,
+            mata_pelajaran=context.mata_pelajaran,
+            kelas=context.kelas,
+            tugas=context.judul_tugas,
+            nama_siswa=item.nama,
+            email_siswa=item.email,
+            persentase_indikasi=item.persentase,
+            band=item.band,
+            dinilai_model=item.dinilai_ai,
+            bukti_ringkas=item.bukti,
+            teks_asli=siswa.text,
+            sorotan=highlights,
+        )
+        hasil.append((berkas_bukti[idx], build_ai_usage_evidence_pdf(doc)))
+    return hasil
+
+
+def _package_zip(
+    target: Path,
+    report_name: str,
+    report_pdf_bytes: bytes,
+    bukti_pdfs: list[tuple[str, bytes]],
+) -> None:
+    """Kemas PDF laporan kelas + seluruh PDF bukti per siswa ke dalam 1 ZIP."""
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(report_name, report_pdf_bytes)
+        for rel_path, pdf_bytes in bukti_pdfs:
+            archive.writestr(rel_path, pdf_bytes)
+
+
 def _build_payload(
     context: IndicationContext,
     document: ReportDocument,
     outcomes: list[Indication],
+    berkas_bukti: list[str],
+    sorotan_per_siswa: list[list[AiSuspiciousSpan]],
     skipped: list[StudentSubmission],
     stats: _IndicationStats,
     pdf_bytes: bytes,
@@ -373,8 +457,10 @@ def _build_payload(
                 "band": item.band,
                 "bukti": item.bukti,
                 "dinilai_model": item.dinilai_ai,
+                "file_bukti": berkas_bukti[idx],
+                "jumlah_sorotan": len(sorotan_per_siswa[idx]),
             }
-            for item in outcomes
+            for idx, item in enumerate(outcomes)
         ],
         "tidak_diperiksa": [
             {
@@ -388,13 +474,21 @@ def _build_payload(
     }
 
 
-async def _write_pdf_artifact(
-    job: Job, document: ReportDocument
+async def _write_zip_artifact(
+    job: Job,
+    context: IndicationContext,
+    document: ReportDocument,
+    bukti_pdfs: list[tuple[str, bytes]],
 ) -> tuple[Path, bytes]:
-    """Susun PDF di luar event loop, lalu simpan di direktori job."""
+    """Susun PDF rekap + seluruh PDF bukti per siswa menjadi 1 paket ZIP."""
     pdf_bytes = await asyncio.to_thread(build_report_pdf, document)
-    artifact = job.tmp_dir / "laporan-indikasi-ai.pdf"
-    artifact.write_bytes(pdf_bytes)
+    base_name = (
+        f"laporan-indikasi-ai-{slugify(context.kelas)}-{slugify(context.judul_tugas)}"
+    )
+    artifact = job.tmp_dir / f"{base_name}.zip"
+    await asyncio.to_thread(
+        _package_zip, artifact, "laporan-indikasi-ai.pdf", pdf_bytes, bukti_pdfs
+    )
     return artifact, pdf_bytes
 
 
@@ -410,18 +504,47 @@ async def _publish(
     job: Job,
     *,
     context: IndicationContext,
+    submissions: list[StudentSubmission],
     outcomes: list[Indication],
     skipped: list[StudentSubmission],
     stats: _IndicationStats,
 ) -> None:
-    """Susun laporan indikasi AI (PDF + JSON), lalu tandai job selesai."""
+    """Susun PDF bukti per siswa, PDF rekap kelas, paket ZIP, dan JSON."""
     await job_store.update(
-        job.id, progress=80, message="Menyusun laporan indikasi penggunaan AI."
+        job.id, progress=78, message="Menandai kalimat dicurigai AI dan menyusun PDF bukti."
     )
 
-    document = _build_report(context, outcomes, _build_deskripsi(stats))
-    artifact, pdf_bytes = await _write_pdf_artifact(job, document)
-    payload = _build_payload(context, document, outcomes, skipped, stats, pdf_bytes)
+    sorotan_per_siswa = await asyncio.to_thread(
+        lambda: [
+            find_ai_suspicious_spans(siswa.text, overall_score=item.persentase)
+            for siswa, item in zip(submissions, outcomes, strict=True)
+        ]
+    )
+    berkas_bukti = [_nama_berkas_bukti(item.nomor, item.nama) for item in outcomes]
+    bukti_pdfs = await asyncio.to_thread(
+        _build_evidence_pdfs,
+        context,
+        submissions,
+        outcomes,
+        berkas_bukti,
+        sorotan_per_siswa,
+    )
+
+    await job_store.update(
+        job.id, progress=90, message="Menyusun laporan indikasi AI dan paket ZIP."
+    )
+    document = _build_report(context, outcomes, berkas_bukti, _build_deskripsi(stats))
+    artifact, pdf_bytes = await _write_zip_artifact(job, context, document, bukti_pdfs)
+    payload = _build_payload(
+        context,
+        document,
+        outcomes,
+        berkas_bukti,
+        sorotan_per_siswa,
+        skipped,
+        stats,
+        pdf_bytes,
+    )
     result_json = _write_json_artifact(job, payload)
 
     await job_store.update(
@@ -431,7 +554,7 @@ async def _publish(
         message="Selesai.",
         artifact_path=artifact,
         artifact_name=artifact.name,
-        artifact_media_type="application/pdf",
+        artifact_media_type=ZIP_MEDIA_TYPE,
         json_path=result_json,
         result=payload,
     )
@@ -449,11 +572,7 @@ async def run_ai_usage_job(
     context: IndicationContext,
     jawaban: JawabanMasuk,
 ) -> None:
-    """Periksa indikasi penggunaan AI satu batch jawaban, lalu tulis PDF + JSON.
-
-    Urutan langkah: baca jawaban → hitung ciri heuristik → minta pendapat
-    model untuk band ambigu → susun laporan.
-    """
+    """Periksa indikasi penggunaan AI satu batch jawaban, lalu tulis ZIP + JSON."""
     batch = await _read_batch(job, jawaban)
     submissions: list[StudentSubmission] = batch.graded
     _require_submissions(submissions)
@@ -469,6 +588,7 @@ async def run_ai_usage_job(
     await _publish(
         job,
         context=context,
+        submissions=submissions,
         outcomes=outcomes,
         skipped=batch.skipped,
         stats=stats,

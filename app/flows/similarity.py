@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,15 +26,22 @@ from app.core.errors import InvalidRequest
 from app.core.llm import llm
 from app.core.naming import slugify
 from app.core.tasks import Task
-from app.domain.documents import BarisPlagiasi, RekapPlagiasi
+from app.domain.documents import (
+    BarisPlagiasi,
+    PlagiarismEvidenceDocument,
+    PlagiarismHighlight,
+    RekapPlagiasi,
+)
 from app.domain.models import BatchIngest, StudentSubmission
 from app.domain.schemas import PairJudgeDraft
 from app.domain.similarity import (
+    MatchedSpan,
     PairResult,
     SimilarityReport,
     build_pairs,
     describe_similarity,
     finalize,
+    find_matched_spans,
     select_grey_band,
 )
 from app.ingest.batch import JawabanMasuk, muat_jawaban
@@ -41,7 +49,10 @@ from app.ingest.vision import buat_pembaca
 from app.jobs import Job, JobState, job_store
 from app.observability.logger import get_logger
 from app.prompts.indikasi import build_kemiripan_messages
-from app.render.excel import EXCEL_MEDIA_TYPE, build_rekap_plagiasi
+from app.render.excel import build_rekap_plagiasi
+from app.render.pdf import build_plagiarism_evidence_pdf
+
+ZIP_MEDIA_TYPE = "application/zip"
 
 logger = get_logger(__name__)
 
@@ -285,19 +296,22 @@ def _build_catatan(jumlah_skipped: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _excel_baris(
-    submissions: list[StudentSubmission], report: SimilarityReport
-) -> list[BarisPlagiasi]:
-    """Baris rekap: satu siswa satu angka, yaitu kemiripan tertingginya.
+def _nama_berkas_bukti(index: int, nama: str) -> str:
+    return f"bukti/{index + 1:03d}_{slugify(nama, fallback='siswa')}.pdf"
 
-    Angka tunggal per siswa inilah yang diminta template. Rincian "mirip dengan
-    siapa" tetap ada di berkas JSON, karena satu kolom tidak cukup untuk itu.
-    """
+
+def _excel_baris(
+    submissions: list[StudentSubmission],
+    report: SimilarityReport,
+    berkas_bukti: list[str],
+) -> list[BarisPlagiasi]:
+    """Baris rekap: satu siswa satu angka kemiripan tertinggi + tautan berkas bukti."""
     return [
         BarisPlagiasi(
             nama=item.nama,
             email=item.email,
             persentase=round(report.tertinggi[index], 2),
+            berkas=berkas_bukti[index],
         )
         for index, item in enumerate(submissions)
     ]
@@ -307,6 +321,7 @@ def _build_rekap(
     context: SimilarityContext,
     submissions: list[StudentSubmission],
     report: SimilarityReport,
+    berkas_bukti: list[str],
     deskripsi: list[str],
     catatan: list[str],
 ) -> RekapPlagiasi:
@@ -316,7 +331,7 @@ def _build_rekap(
         kelas=context.kelas,
         tugas=context.judul_tugas,
         deskripsi=[*deskripsi, *catatan],
-        baris=_excel_baris(submissions, report),
+        baris=_excel_baris(submissions, report, berkas_bukti),
     )
 
 
@@ -335,7 +350,10 @@ def _mirip_dengan(
 
 
 def _student_payload_rows(
-    submissions: list[StudentSubmission], report: SimilarityReport
+    submissions: list[StudentSubmission],
+    report: SimilarityReport,
+    berkas_bukti: list[str],
+    sorotan_per_siswa: list[list[MatchedSpan]],
 ) -> list[dict[str, object]]:
     return [
         {
@@ -345,6 +363,8 @@ def _student_payload_rows(
             "persentase_kemiripan": round(report.tertinggi[index], 2),
             "keterangan": _keterangan_for(report.tertinggi[index]),
             "paling_mirip_dengan": _mirip_dengan(submissions, report, index),
+            "file_bukti": berkas_bukti[index],
+            "jumlah_sorotan": len(sorotan_per_siswa[index]),
         }
         for index in range(len(submissions))
     ]
@@ -373,6 +393,8 @@ def _build_payload(
     context: SimilarityContext,
     rekap: RekapPlagiasi,
     outcome: _SimilarityOutcome,
+    berkas_bukti: list[str],
+    sorotan_per_siswa: list[list[MatchedSpan]],
 ) -> dict[str, object]:
     """Seluruh hasil sebagai data, siap ditulis menjadi berkas JSON."""
     return {
@@ -390,7 +412,9 @@ def _build_payload(
             "jumlah_tinggi": outcome.stats.jumlah_tinggi,
             "pasangan_diperiksa_ai": outcome.stats.pasangan_ai,
         },
-        "siswa": _student_payload_rows(outcome.submissions, outcome.report),
+        "siswa": _student_payload_rows(
+            outcome.submissions, outcome.report, berkas_bukti, sorotan_per_siswa
+        ),
         "pasangan": _pair_payload_rows(outcome.submissions, outcome.pairs),
         "tidak_diperiksa": [
             {
@@ -404,6 +428,55 @@ def _build_payload(
     }
 
 
+def _build_evidence_pdfs(
+    context: SimilarityContext,
+    submissions: list[StudentSubmission],
+    report: SimilarityReport,
+    berkas_bukti: list[str],
+    sorotan_per_siswa: list[list[MatchedSpan]],
+) -> list[tuple[str, bytes]]:
+    """Susun berkas PDF bukti ber-highlight untuk setiap siswa."""
+    hasil: list[tuple[str, bytes]] = []
+    for index, siswa in enumerate(submissions):
+        highlights = [
+            PlagiarismHighlight(
+                start=span.start,
+                end=span.end,
+                mitra_nama=submissions[span.partner_index].nama,
+                mitra_email=submissions[span.partner_index].email,
+                persentase=span.partner_persentase,
+            )
+            for span in sorotan_per_siswa[index]
+        ]
+        doc = PlagiarismEvidenceDocument(
+            pengajar=context.pengajar,
+            mata_pelajaran=context.mata_pelajaran,
+            kelas=context.kelas,
+            tugas=context.judul_tugas,
+            nama_siswa=siswa.nama,
+            email_siswa=siswa.email,
+            persentase_tertinggi=round(report.tertinggi[index], 2),
+            paling_mirip_dengan=_mirip_dengan(submissions, report, index),
+            teks_asli=siswa.text,
+            sorotan=highlights,
+        )
+        hasil.append((berkas_bukti[index], build_plagiarism_evidence_pdf(doc)))
+    return hasil
+
+
+def _package_zip(
+    target: Path,
+    excel_name: str,
+    excel_bytes: bytes,
+    bukti_pdfs: list[tuple[str, bytes]],
+) -> None:
+    """Kemas Excel rekap + seluruh PDF bukti ke dalam satu arsip ZIP."""
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(excel_name, excel_bytes)
+        for rel_path, pdf_bytes in bukti_pdfs:
+            archive.writestr(rel_path, pdf_bytes)
+
+
 async def _publish(
     job: Job,
     *,
@@ -414,17 +487,31 @@ async def _publish(
     skipped: list[StudentSubmission],
     pasangan_ai: int,
 ) -> None:
-    """Susun rekap Excel dan JSON, lalu tandai job selesai."""
+    """Susun PDF bukti per siswa, Excel rekap, paket ZIP, dan JSON, lalu selesai."""
     stats = _summarise(report, len(submissions), pasangan_ai)
 
     await job_store.update(
-        job.id, progress=80, message="Menyusun rekap kemiripan."
+        job.id, progress=78, message="Menandai bagian mirip dan menyusun PDF bukti."
     )
+
+    texts = [item.text for item in submissions]
+    sorotan_per_siswa = await asyncio.to_thread(
+        find_matched_spans,
+        texts,
+        report,
+        low=settings.sim_llm_low,
+        shingle_size=settings.sim_shingle_size,
+    )
+    berkas_bukti = [
+        _nama_berkas_bukti(index, item.nama)
+        for index, item in enumerate(submissions)
+    ]
 
     rekap = _build_rekap(
         context,
         submissions,
         report,
+        berkas_bukti,
         deskripsi=_build_deskripsi(stats),
         catatan=_build_catatan(len(skipped)),
     )
@@ -436,17 +523,36 @@ async def _publish(
         stats=stats,
     )
 
-    artifact = await _write_excel_artifact(job, rekap)
-    payload = _build_payload(context, rekap, outcome)
+    bukti_pdfs = await asyncio.to_thread(
+        _build_evidence_pdfs,
+        context,
+        submissions,
+        report,
+        berkas_bukti,
+        sorotan_per_siswa,
+    )
+
+    await job_store.update(
+        job.id, progress=90, message="Menyusun rekap Excel dan paket ZIP."
+    )
+    artifact = await _write_zip_artifact(job, rekap, bukti_pdfs)
+    payload = _build_payload(
+        context, rekap, outcome, berkas_bukti, sorotan_per_siswa
+    )
     result_json = _write_json_artifact(job, payload)
     await _finish(job, artifact=artifact, result_json=result_json, payload=payload)
 
 
-async def _write_excel_artifact(job: Job, rekap: RekapPlagiasi) -> Path:
-    """Susun berkas Excel di luar event loop, lalu simpan di direktori job."""
-    isi = await asyncio.to_thread(build_rekap_plagiasi, rekap)
-    artifact = job.tmp_dir / f"{_nama_berkas(rekap)}.xlsx"
-    artifact.write_bytes(isi)
+async def _write_zip_artifact(
+    job: Job, rekap: RekapPlagiasi, bukti_pdfs: list[tuple[str, bytes]]
+) -> Path:
+    """Susun Excel + seluruh PDF bukti ke dalam satu berkas ZIP."""
+    excel_bytes = await asyncio.to_thread(build_rekap_plagiasi, rekap)
+    base_name = _nama_berkas(rekap)
+    artifact = job.tmp_dir / f"{base_name}.zip"
+    await asyncio.to_thread(
+        _package_zip, artifact, f"{base_name}.xlsx", excel_bytes, bukti_pdfs
+    )
     return artifact
 
 
@@ -476,7 +582,7 @@ async def _finish(
         message="Selesai.",
         artifact_path=artifact,
         artifact_name=artifact.name,
-        artifact_media_type=EXCEL_MEDIA_TYPE,
+        artifact_media_type=ZIP_MEDIA_TYPE,
         json_path=result_json,
         result=payload,
     )

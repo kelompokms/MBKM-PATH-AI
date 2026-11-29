@@ -32,10 +32,15 @@ from reportlab.platypus import (
 )
 
 from app.domain.documents import (
+    AiUsageEvidenceDocument,
+    AiUsageHighlight,
     IllustrationImage,
     MaterialDocument,
+    PlagiarismEvidenceDocument,
+    PlagiarismHighlight,
     ReportDocument,
     ReviewDocument,
+    SumberRujukan,
 )
 from app.domain.schemas import (
     DiagramSpec,
@@ -294,13 +299,20 @@ def _diagram_block(diagram: DiagramSpec) -> list:
 
 
 def _ilustrasi_block(image: IllustrationImage) -> list:
-    """Blok ilustrasi: gambar beserta keterangan; kosong bila gambar rusak."""
+    """Blok ilustrasi: gambar beserta keterangan dan tautan sumber bila ada."""
     flowable = _image_flowable(image.image, theme.CONTENT_WIDTH)
     if flowable is None:
         return []
     block: list = [flowable]
     caption = image.keterangan or image.judul
-    if caption:
+    if caption and image.sumber_url:
+        url = escape(image.sumber_url)
+        markup = (
+            f'{escape(caption)} — '
+            f'<a href="{url}" color="#2B5F8C"><u>Sumber Gambar</u></a>'
+        )
+        block.append(Paragraph(markup, theme.CAPTION))
+    elif caption:
         block.append(_p(caption, theme.CAPTION))
     return [KeepTogether(block)]
 
@@ -313,8 +325,21 @@ def _kesimpulan_block(kesimpulan: list[str]) -> list:
     return block
 
 
+def _sumber_block(sumber: list[SumberRujukan]) -> list:
+    """Daftar tautan sumber nyata & terverifikasi di bagian akhir materi."""
+    if not sumber:
+        return []
+    block: list = [Spacer(1, 8), _p("Sumber & Referensi", theme.SECTION)]
+    for item in sumber:
+        judul = escape(item.judul)
+        url = escape(item.url)
+        markup = f'{judul}<br/><a href="{url}" color="#2B5F8C"><u>{url}</u></a>'
+        block.append(Paragraph(markup, theme.BULLET, bulletText="•"))
+    return block
+
+
 def build_material_pdf(document: MaterialDocument) -> bytes:
-    """PDF materi: Kepala, Isi, Kesimpulan."""
+    """PDF materi: Kepala, Isi, Kesimpulan, dan Sumber Referensi."""
     buffer = io.BytesIO()
     story: list = []
 
@@ -334,6 +359,7 @@ def build_material_pdf(document: MaterialDocument) -> bytes:
         story.extend(_ilustrasi_block(image))
 
     story.extend(_kesimpulan_block(document.kesimpulan))
+    story.extend(_sumber_block(document.sumber))
 
     template = _doc_template(buffer)
     template.build(
@@ -515,6 +541,317 @@ def build_review_pdf(document: ReviewDocument) -> bytes:
     template.build(
         story,
         canvasmaker=_canvas_factory(footer_label(), document.judul[:60]),
+    )
+    return buffer.getvalue()
+
+
+def _highlight_markup(
+    text: str, highlights: list[PlagiarismHighlight]
+) -> list[str]:
+    """Ubah teks asli + daftar sorotan menjadi daftar paragraf XML ReportLab."""
+    ordered = sorted(highlights, key=lambda item: (item.start, item.end))
+    # Bangun segmen per rentang karakter agar tidak memotong tag XML.
+    parts: list[str] = []
+    cursor = 0
+
+    for nomor, item in enumerate(ordered, start=1):
+        start = max(cursor, min(item.start, len(text)))
+        end = max(start, min(item.end, len(text)))
+        if start > cursor:
+            parts.append(escape(text[cursor:start]))
+        if end > start:
+            bg = "#FFCDD2" if item.persentase >= 75.0 else "#FFF59D"
+            fg = "#B71C1C" if item.persentase >= 75.0 else "#E65100"
+            snippet = escape(text[start:end])
+            tag = escape(
+                f"[#{nomor} Mirip: {item.mitra_nama} ({item.persentase:.2f}%)]"
+            )
+            parts.append(
+                f'<font backColor="{bg}">{snippet}</font> '
+                f'<b><font color="{fg}" size="8">{tag}</font></b>'
+            )
+        cursor = end
+
+    if cursor < len(text):
+        parts.append(escape(text[cursor:]))
+
+    full = "".join(parts)
+    # Pecah per baris kosong agar dokumen panjang tetap terbagi mulus antar halaman.
+    blocks = [blk.strip() for blk in full.split("\n\n") if blk.strip()]
+    if not blocks:
+        return [escape("(Jawaban kosong)")]
+    return [blk.replace("\n", "<br/>") for blk in blocks]
+
+
+def _sorotan_table(
+    text: str, highlights: list[PlagiarismHighlight]
+) -> Table:
+    """Tabel ringkasan penanda plagiasi: nomor, mitra, skor, dan kutipan."""
+    rows: list[list[Paragraph]] = [
+        [
+            Paragraph("No", theme.TABLE_HEADER_CENTER),
+            Paragraph("Mirip Dengan", theme.TABLE_HEADER),
+            Paragraph("Skor", theme.TABLE_HEADER_CENTER),
+            Paragraph("Bagian yang Ditandai", theme.TABLE_HEADER),
+        ]
+    ]
+    for nomor, item in enumerate(highlights, start=1):
+        kutipan = text[item.start : item.end].strip().replace("\n", " ")
+        if len(kutipan) > 180:
+            kutipan = kutipan[:177] + "..."
+        mitra = f"{item.mitra_nama}\n({item.mitra_email})"
+        rows.append(
+            [
+                Paragraph(f"#{nomor}", theme.TABLE_CELL_CENTER),
+                Paragraph(escape(mitra).replace("\n", "<br/>"), theme.TABLE_CELL),
+                Paragraph(f"{item.persentase:.2f}%", theme.TABLE_CELL_CENTER),
+                Paragraph(escape(kutipan), theme.TABLE_CELL),
+            ]
+        )
+
+    widths = [
+        theme.CONTENT_WIDTH * 0.08,
+        theme.CONTENT_WIDTH * 0.28,
+        theme.CONTENT_WIDTH * 0.12,
+        theme.CONTENT_WIDTH * 0.52,
+    ]
+    table = Table(rows, colWidths=widths, repeatRows=1)
+    table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), theme.ACCENT),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [theme.WHITE, theme.SOFT]),
+                ("GRID", (0, 0), (-1, -1), 0.4, theme.RULE),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    return table
+
+
+def build_plagiarism_evidence_pdf(document: PlagiarismEvidenceDocument) -> bytes:
+    """PDF bukti per siswa: teks jawaban asli dengan highlight & komentar plagiasi."""
+    buffer = io.BytesIO()
+    story: list = []
+
+    subjudul = f"{document.mata_pelajaran} — {document.kelas} — {document.tugas}"
+    _title_block("Bukti Pemeriksaan Kemiripan Jawaban", subjudul, story)
+
+    story.append(
+        _meta_block(
+            [
+                ("Nama Siswa", document.nama_siswa),
+                ("Email", document.email_siswa),
+                ("Pengajar", document.pengajar),
+                ("Kemiripan Tertinggi", f"{document.persentase_tertinggi:.2f}%"),
+                (
+                    "Paling Mirip Dengan",
+                    document.paling_mirip_dengan or "Tidak ada kemiripan signifikan",
+                ),
+            ]
+        )
+    )
+    story.append(Spacer(1, 8))
+
+    story.append(_p("Ringkasan Penanda Plagiasi", theme.SECTION))
+    if document.sorotan:
+        story.append(_sorotan_table(document.teks_asli, document.sorotan))
+    else:
+        story.append(
+            _p(
+                "Tidak ditemukan bagian teks yang terdeteksi kemiripan signifikan "
+                "dengan siswa lain pada batch ini.",
+                theme.BODY,
+            )
+        )
+
+    story.append(Spacer(1, 8))
+    story.append(_p("Jawaban Asli Siswa (Dengan Penanda Highlight)", theme.SECTION))
+
+    for markup in _highlight_markup(document.teks_asli, document.sorotan):
+        story.append(Paragraph(markup, theme.BODY))
+
+    story.append(Spacer(1, 10))
+    story.append(
+        _p(
+            "Keterangan warna: sorotan merah muda menandakan kemiripan tinggi "
+            "(>=75%), sorotan kuning menandakan kemiripan sedang. Penanda ini "
+            "adalah indikasi untuk ditinjau pengajar, bukan bukti mutlak.",
+            theme.SMALL,
+        )
+    )
+
+    template = _doc_template(buffer)
+    template.build(
+        story,
+        canvasmaker=_canvas_factory(
+            footer_label(), f"Bukti Kemiripan - {document.nama_siswa}"[:60]
+        ),
+    )
+    return buffer.getvalue()
+
+
+def _ai_highlight_markup(
+    text: str, highlights: list[AiUsageHighlight]
+) -> list[str]:
+    """Ubah teks asli + sorotan indikasi AI menjadi daftar paragraf XML ReportLab."""
+    ordered = sorted(highlights, key=lambda item: (item.start, item.end))
+    parts: list[str] = []
+    cursor = 0
+
+    for nomor, item in enumerate(ordered, start=1):
+        start = max(cursor, min(item.start, len(text)))
+        end = max(start, min(item.end, len(text)))
+        if start > cursor:
+            parts.append(escape(text[cursor:start]))
+        if end > start:
+            is_high = item.tingkat == "Tinggi"
+            bg = "#FFCDD2" if is_high else "#FFF59D"
+            fg = "#B71C1C" if is_high else "#E65100"
+            snippet = escape(text[start:end])
+            tag = escape(
+                f"[#{nomor} Indikasi AI {item.tingkat} ({item.skor:.0f}%) — {item.alasan}]"
+            )
+            parts.append(
+                f'<font backColor="{bg}">{snippet}</font> '
+                f'<b><font color="{fg}" size="8">{tag}</font></b>'
+            )
+        cursor = end
+
+    if cursor < len(text):
+        parts.append(escape(text[cursor:]))
+
+    full = "".join(parts)
+    blocks = [blk.strip() for blk in full.split("\n\n") if blk.strip()]
+    if not blocks:
+        return [escape("(Jawaban kosong)")]
+    return [blk.replace("\n", "<br/>") for blk in blocks]
+
+
+def _ai_sorotan_table(
+    text: str, highlights: list[AiUsageHighlight]
+) -> Table:
+    """Tabel ringkasan kalimat yang dicurigai menggunakan AI."""
+    rows: list[list[Paragraph]] = [
+        [
+            Paragraph("No", theme.TABLE_HEADER_CENTER),
+            Paragraph("Tingkat", theme.TABLE_HEADER_CENTER),
+            Paragraph("Alasan Kecurigaan", theme.TABLE_HEADER),
+            Paragraph("Kalimat yang Ditandai", theme.TABLE_HEADER),
+        ]
+    ]
+    for nomor, item in enumerate(highlights, start=1):
+        kutipan = text[item.start : item.end].strip().replace("\n", " ")
+        if len(kutipan) > 160:
+            kutipan = kutipan[:157] + "..."
+        rows.append(
+            [
+                Paragraph(f"#{nomor}", theme.TABLE_CELL_CENTER),
+                Paragraph(
+                    f"{escape(item.tingkat)}<br/>({item.skor:.0f}%)",
+                    theme.TABLE_CELL_CENTER,
+                ),
+                Paragraph(escape(item.alasan), theme.TABLE_CELL),
+                Paragraph(escape(kutipan), theme.TABLE_CELL),
+            ]
+        )
+
+    widths = [
+        theme.CONTENT_WIDTH * 0.08,
+        theme.CONTENT_WIDTH * 0.14,
+        theme.CONTENT_WIDTH * 0.34,
+        theme.CONTENT_WIDTH * 0.44,
+    ]
+    table = Table(rows, colWidths=widths, repeatRows=1)
+    table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), theme.ACCENT),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [theme.WHITE, theme.SOFT]),
+                ("GRID", (0, 0), (-1, -1), 0.4, theme.RULE),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    return table
+
+
+def build_ai_usage_evidence_pdf(document: AiUsageEvidenceDocument) -> bytes:
+    """PDF bukti per siswa: jawaban asli dengan highlight kalimat dicurigai AI."""
+    buffer = io.BytesIO()
+    story: list = []
+
+    subjudul = f"{document.mata_pelajaran} — {document.kelas} — {document.tugas}"
+    _title_block("Bukti Pemeriksaan Indikasi Penggunaan AI", subjudul, story)
+
+    story.append(
+        _meta_block(
+            [
+                ("Nama Siswa", document.nama_siswa),
+                ("Email", document.email_siswa),
+                ("Pengajar", document.pengajar),
+                (
+                    "Indikasi Penggunaan AI",
+                    f"{document.persentase_indikasi:.2f}% ({document.band})",
+                ),
+                (
+                    "Penilaian Tambahan AI",
+                    "Ya (rentang ambigu)" if document.dinilai_model else "Tidak (heuristik)",
+                ),
+            ]
+        )
+    )
+    story.append(Spacer(1, 8))
+
+    if document.bukti_ringkas:
+        story.append(_p("Ringkasan Ciri Teks", theme.SECTION))
+        for item in document.bukti_ringkas:
+            story.append(Paragraph(escape(item), theme.BULLET, bulletText="•"))
+        story.append(Spacer(1, 6))
+
+    story.append(_p("Kalimat yang Dicurigai Menggunakan AI", theme.SECTION))
+    if document.sorotan:
+        story.append(_ai_sorotan_table(document.teks_asli, document.sorotan))
+    else:
+        story.append(
+            _p(
+                "Tidak ditemukan kalimat spesifik dengan ciri kuat penggunaan AI "
+                "pada jawaban ini.",
+                theme.BODY,
+            )
+        )
+
+    story.append(Spacer(1, 8))
+    story.append(
+        _p("Jawaban Asli Siswa (Dengan Highlight Indikasi AI)", theme.SECTION)
+    )
+    for markup in _ai_highlight_markup(document.teks_asli, document.sorotan):
+        story.append(Paragraph(markup, theme.BODY))
+
+    story.append(Spacer(1, 10))
+    story.append(
+        _p(
+            "Keterangan warna: sorotan merah muda menandakan indikasi AI tinggi, "
+            "sorotan kuning menandakan indikasi AI sedang. Hasil ini adalah "
+            "indikasi statistik untuk bahan klarifikasi pengajar, bukan bukti mutlak.",
+            theme.SMALL,
+        )
+    )
+
+    template = _doc_template(buffer)
+    template.build(
+        story,
+        canvasmaker=_canvas_factory(
+            footer_label(), f"Bukti Indikasi AI - {document.nama_siswa}"[:60]
+        ),
     )
     return buffer.getvalue()
 

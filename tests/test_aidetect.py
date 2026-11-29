@@ -66,3 +66,46 @@ def test_skor_selalu_dalam_rentang_nol_sampai_seratus() -> None:
     for teks in (SANTUAI, RAPIH, PENDEK):
         hasil = analyze(teks)
         assert 0.0 <= hasil.skor <= 100.0
+
+
+def test_sorotan_kalimat_ai_menandai_kalimat_formal_dan_menghasilkan_pdf() -> None:
+    from app.domain.aidetect import find_ai_suspicious_spans
+    from app.domain.documents import AiUsageEvidenceDocument, AiUsageHighlight
+    from app.render.pdf import build_ai_usage_evidence_pdf
+
+    teks = (
+        "Secara fundamental, fotosintesis merupakan mekanisme biokimia esensial "
+        "di mana organisme autotrof mengonversi energi cahaya menjadi energi kimia "
+        "dalam bentuk glukosa secara komprehensif. "
+        "Kalau menurut aku sih ini gampang banget dipahami pas praktikum kemarin."
+    )
+    spans = find_ai_suspicious_spans(teks, overall_score=75.0)
+    assert len(spans) == 1
+    assert "Secara fundamental" in teks[spans[0].start : spans[0].end]
+    assert spans[0].alasan
+
+    doc = AiUsageEvidenceDocument(
+        pengajar="Ratna",
+        mata_pelajaran="Biologi",
+        kelas="VII A",
+        tugas="UH 1",
+        nama_siswa="Dedi Pratama",
+        email_siswa="dedi@sekolah.id",
+        persentase_indikasi=75.0,
+        band="Tinggi",
+        dinilai_model=False,
+        bukti_ringkas=["Frasa formal khas AI terdeteksi"],
+        teks_asli=teks,
+        sorotan=[
+            AiUsageHighlight(
+                start=s.start,
+                end=s.end,
+                skor=s.skor,
+                tingkat=s.tingkat,
+                alasan=s.alasan,
+            )
+            for s in spans
+        ],
+    )
+    pdf_bytes = build_ai_usage_evidence_pdf(doc)
+    assert pdf_bytes.startswith(b"%PDF")

@@ -89,7 +89,7 @@ def build_rekap_koreksi(rekap: RekapKoreksi) -> bytes:
 
 
 def build_rekap_plagiasi(rekap: RekapPlagiasi) -> bytes:
-    """Isi lembar plagiasi: persentase kemiripan tertinggi tiap siswa (1 lembar saja)."""
+    """Isi lembar plagiasi: persentase kemiripan tertinggi + tautan berkas bukti."""
     buku = _buka_template()
     lembar = _cari_lembar(buku, "plagiasi")
     _sisakan_lembar(buku, lembar)
@@ -104,10 +104,12 @@ def build_rekap_plagiasi(rekap: RekapPlagiasi) -> bytes:
     )
 
     baris = [
-        [nomor, item.nama, item.email, item.persentase]
+        [nomor, item.nama, item.email, item.persentase, item.berkas]
         for nomor, item in enumerate(rekap.baris, start=1)
     ]
-    _tulis_baris(lembar, "plagiasi", baris, kolom_terakhir=4)
+    _pastikan_kolom_file(lembar)
+    _tulis_baris(lembar, "plagiasi", baris, kolom_terakhir=5)
+    _pasang_tautan_file(lembar, rekap)
 
     return _simpan(buku)
 
@@ -275,6 +277,35 @@ def _tulis_baris(
 
         for kolom, nilai in enumerate(isi[:kolom_terakhir], start=1):
             lembar.cell(row=sasaran, column=kolom).value = nilai
+
+
+def _pastikan_kolom_file(lembar: Worksheet) -> None:
+    """Pastikan kolom ke-5 ('File') ada di header tabel plagiasi."""
+    baris_judul = _cari_baris_tabel(lembar, "plagiasi")
+    sel_file = lembar.cell(row=baris_judul, column=5)
+    if sel_file.value:
+        return
+    contoh = lembar.cell(row=baris_judul, column=4)
+    sel_file.value = "File"
+    sel_file.font = copy(contoh.font)
+    sel_file.border = copy(contoh.border)
+    sel_file.fill = copy(contoh.fill)
+    sel_file.alignment = copy(contoh.alignment)
+    lembar.column_dimensions["E"].width = 36
+
+
+def _pasang_tautan_file(lembar: Worksheet, rekap: RekapPlagiasi) -> None:
+    """Jadikan sel kolom File sebagai hyperlink relatif ke PDF bukti di dalam ZIP."""
+    awal = _cari_baris_tabel(lembar, "plagiasi") + 1
+    for indeks, item in enumerate(rekap.baris):
+        if not item.berkas:
+            continue
+        sel = lembar.cell(row=awal + indeks, column=5)
+        sel.hyperlink = item.berkas
+        font = copy(sel.font)
+        font.color = "0563C1"
+        font.underline = "single"
+        sel.font = font
 
 
 def _salin_gaya(

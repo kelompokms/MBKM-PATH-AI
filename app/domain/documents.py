@@ -19,14 +19,23 @@ from app.domain.schemas import (
 
 
 @dataclass
+class SumberRujukan:
+    """Satu tautan sumber nyata & terverifikasi untuk dicantumkan di keluaran."""
+
+    judul: str
+    url: str
+
+
+@dataclass
 class IllustrationImage:
-    """Satu gambar pelengkap, siap ditempelkan ke PDF."""
+    """Satu gambar pelengkap, siap ditempelkan ke PDF atau PPTX."""
 
     judul: str
     keterangan: str
     # Namanya `image`, bukan `png`: model gambar mengembalikan JPEG, dan
     # hanya format yang tidak bisa ditempelkan ke PDF yang dikonversi.
     image: bytes
+    sumber_url: str = ""
 
 
 @dataclass
@@ -38,6 +47,7 @@ class MaterialDocument:
     pertanyaan: str | None = None
     diagram: DiagramSpec | None = None
     ilustrasi: list[IllustrationImage] = field(default_factory=list)
+    sumber: list[SumberRujukan] = field(default_factory=list)
 
 
 @dataclass
@@ -91,11 +101,68 @@ class RekapKoreksi:
 
 @dataclass
 class BarisPlagiasi:
-    """Satu baris rekap kemiripan: satu siswa dan persentase tertingginya."""
+    """Satu baris rekap kemiripan: satu siswa, persentase tertinggi, dan berkas bukti."""
 
     nama: str
     email: str
     persentase: float
+    berkas: str = ""
+
+
+@dataclass
+class PlagiarismHighlight:
+    """Satu bagian teks yang ditandai mirip beserta sumber pasangannya."""
+
+    start: int
+    end: int
+    mitra_nama: str
+    mitra_email: str
+    persentase: float
+
+
+@dataclass
+class PlagiarismEvidenceDocument:
+    """Dokumen bukti per siswa: jawaban asli dengan penanda highlight & komentar."""
+
+    pengajar: str
+    mata_pelajaran: str
+    kelas: str
+    tugas: str
+    nama_siswa: str
+    email_siswa: str
+    persentase_tertinggi: float
+    paling_mirip_dengan: str | None
+    teks_asli: str
+    sorotan: list[PlagiarismHighlight] = field(default_factory=list)
+
+
+@dataclass
+class AiUsageHighlight:
+    """Satu kalimat pada jawaban siswa yang dicurigai dihasilkan AI."""
+
+    start: int
+    end: int
+    skor: float
+    tingkat: str
+    alasan: str
+
+
+@dataclass
+class AiUsageEvidenceDocument:
+    """Dokumen bukti per siswa: jawaban asli dengan highlight kalimat dicurigai AI."""
+
+    pengajar: str
+    mata_pelajaran: str
+    kelas: str
+    tugas: str
+    nama_siswa: str
+    email_siswa: str
+    persentase_indikasi: float
+    band: str
+    dinilai_model: bool
+    bukti_ringkas: list[str]
+    teks_asli: str
+    sorotan: list[AiUsageHighlight] = field(default_factory=list)
 
 
 @dataclass

@@ -23,7 +23,38 @@ from dataclasses import dataclass, field
 from app.core.config import settings
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SENTENCE_SPAN_RE = re.compile(r"[^.!?\n]+(?:[.!?]+|$)")
 _WORD_RE = re.compile(r"\b[\w'-]+\b", re.UNICODE)
+_ENUM_RE = re.compile(
+    r"\b(pertama|kedua|ketiga|yakni|yaitu)\b", re.IGNORECASE
+)
+
+# Frasa tambahan bernuansa sangat formal yang sering dipakai model bahasa.
+_AI_PHRASES_EXTRA = (
+    "secara fundamental",
+    "secara komprehensif",
+    "secara keseluruhan",
+    "secara signifikan",
+    "dalam konteks ini",
+    "tidak dapat dipungkiri",
+    "merupakan mekanisme",
+    "berperan penting dalam",
+    "dapat diartikan sebagai",
+    "secara umum",
+    "secara spesifik",
+    "memiliki peran penting",
+)
+
+
+@dataclass(frozen=True)
+class AiSuspiciousSpan:
+    """Rentang karakter kalimat pada jawaban asli yang dicurigai dihasilkan AI."""
+
+    start: int
+    end: int
+    skor: float
+    tingkat: str
+    alasan: str
 
 # Nilai awal sebelum sinyal apa pun dihitung. Tengah rentang 0–100.
 _BASE_SCORE = 30.0
@@ -363,3 +394,95 @@ def analyze(text: str) -> HeuristicResult:
     score = _BASE_SCORE + sum(item.bobot for item in sinyal)
     final = round(max(0.0, min(100.0, score)), 2)
     return HeuristicResult(skor=final, band=band_for(final), sinyal=sinyal)
+
+
+def find_ai_suspicious_spans(
+    text: str, *, overall_score: float
+) -> list[AiSuspiciousSpan]:
+    """Deteksi kalimat-kalimat tertentu pada teks asli yang mencirikan tulisan AI.
+
+    Setiap kalimat dinilai dengan ciri linguistik lokal (frasa baku/formal khas
+    LLM, panjang kata, struktur kalimat panjang & enumerasi rapi, serta
+    ketiadaan ragam santai/personal) lalu diselaraskan ringan dengan skor
+    keseluruhan dokumen.
+    """
+    all_phrases = (*_FORMULAIC, *_AI_PHRASES_EXTRA)
+    spans: list[AiSuspiciousSpan] = []
+
+    for match in _SENTENCE_SPAN_RE.finditer(text):
+        raw = match.group(0)
+        stripped = raw.strip()
+        if not stripped:
+            continue
+
+        words = [w.lower() for w in _WORD_RE.findall(stripped)]
+        if len(words) < 8:
+            continue
+
+        lowered = stripped.lower()
+        reasons: list[str] = []
+        delta = 0.0
+
+        # 1. Frasa penghubung/pembuka baku khas model bahasa
+        matched_phrases = [p for p in all_phrases if p in lowered]
+        if matched_phrases:
+            delta += min(40.0, 22.0 * len(matched_phrases))
+            contoh = ", ".join(f'"{p}"' for p in matched_phrases[:2])
+            reasons.append(f"Frasa formal khas AI ({contoh})")
+
+        # 2. Kosakata sangat formal (rata-rata panjang kata tinggi)
+        avg_word_len = statistics.fmean(len(w) for w in words)
+        if avg_word_len >= 6.3:
+            delta += 18.0
+            reasons.append(
+                f"Register sangat formal (rata-rata panjang kata {avg_word_len:.1f} huruf)"
+            )
+
+        # 3. Kalimat panjang dan terstruktur sangat rapi
+        has_struct_punct = any(ch in stripped for ch in (",", ";", ":"))
+        if len(words) >= 24 and has_struct_punct:
+            delta += 15.0
+            reasons.append(
+                f"Kalimat majemuk sangat panjang & rapi ({len(words)} kata)"
+            )
+
+        # 4. Pola enumerasi/perincian terstruktur
+        enum_hits = len(_ENUM_RE.findall(stripped))
+        if enum_hits >= 2:
+            delta += 14.0
+            reasons.append("Pola perincian terstruktur khas keluaran AI")
+
+        # 5. Keragaman kata tinggi dalam kalimat panjang
+        diversity = len(set(words)) / len(words)
+        if len(words) >= 16 and diversity >= 0.78:
+            delta += 8.0
+            reasons.append("Pilihan kata sangat merata tanpa pengulangan alami")
+
+        # Pengurang: ciri kuat tulisan manusia spontan
+        if any(w in _CASUAL for w in words):
+            delta -= 35.0
+        if any(w in _PERSONAL for w in words):
+            delta -= 20.0
+
+        if not reasons:
+            continue
+
+        base = 25.0 + 0.2 * (overall_score - 50.0)
+        sent_score = round(max(0.0, min(100.0, base + delta)), 2)
+        if sent_score < settings.ai_low:
+            continue
+
+        lead = len(raw) - len(raw.lstrip())
+        trail = len(raw) - len(raw.rstrip())
+        tingkat = "Tinggi" if sent_score > settings.ai_high else "Sedang"
+        spans.append(
+            AiSuspiciousSpan(
+                start=match.start() + lead,
+                end=match.end() - trail,
+                skor=sent_score,
+                tingkat=tingkat,
+                alasan="; ".join(reasons[:2]),
+            )
+        )
+
+    return spans
