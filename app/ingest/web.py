@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
+from PIL import Image as PilImage
 
 from app.core.config import settings
 from app.observability.logger import get_logger
@@ -56,9 +58,31 @@ _BLOCKED_HOSTS = (
     "tiktok.com",
     "instagram.com",
     "facebook.com",
+    "pinterest.com",
+    "shutterstock.com",
+    "gettyimages.com",
+    "istockphoto.com",
+    "alamy.com",
+    "dreamstime.com",
+    "123rf.com",
+    "vecteezy.com",
+)
+_WORD_RE = re.compile(r"[a-zA-Z]{3,}")
+_EN_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "that", "this", "showing",
+        "clean", "modern", "style", "vector", "illustration", "educational",
+        "textbook", "diagram", "background", "white", "bright", "soft", "light",
+        "lighting", "high", "resolution", "detailed", "accurate", "clear",
+        "view", "scene", "image", "picture", "visual", "scientific", "color",
+        "colors", "palette", "studio", "flat", "isometric", "cutaway",
+    }
 )
 _MAX_HTML_BYTES = 260_000
 _MAX_PAGE_CHARS = 2_400
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_MIN_IMAGE_WIDTH = 500
+_MIN_IMAGE_HEIGHT = 280
 
 
 @dataclass(frozen=True)
@@ -440,10 +464,126 @@ def extract_openrouter_citations(raw: dict | None) -> list[WebSource]:
     return sources
 
 
+def _extract_image_keywords(text: str) -> list[str]:
+    """Ambil kata kunci subjek nyata (buang kata gaya/stopword) untuk Openverse."""
+    words = [
+        w.lower()
+        for w in _WORD_RE.findall(text or "")
+        if w.lower() not in _EN_STOPWORDS
+    ]
+    return list(dict.fromkeys(words))[:6]
+
+
+def _openverse_is_relevant(keywords: list[str], item: dict) -> bool:
+    """Pastikan judul/tag gambar Openverse benar-benar cocok dengan subjek materi."""
+    if not keywords:
+        return False
+    title = str(item.get("title") or "").lower()
+    tags = " ".join(
+        str(t.get("name") or "").lower()
+        for t in (item.get("tags") or [])
+        if isinstance(t, dict)
+    )
+    haystack = f"{title} {tags}"
+    hits = sum(1 for kw in keywords if kw in haystack)
+    needed = 2 if len(keywords) >= 2 else 1
+    return hits >= needed
+
+
+def _validate_and_normalize_image(raw: bytes) -> bytes | None:
+    """Pastikan byte benar-benar gambar valid beresolusi cukup dan bebas korup."""
+    if not raw or len(raw) > _MAX_IMAGE_BYTES:
+        return None
+    try:
+        with PilImage.open(io.BytesIO(raw)) as img:
+            width, height = img.size
+            if width < _MIN_IMAGE_WIDTH or height < _MIN_IMAGE_HEIGHT:
+                return None
+            out = io.BytesIO()
+            img.convert("RGB").save(out, format="JPEG", quality=90)
+            return out.getvalue()
+    except Exception:
+        return None
+
+
 async def search_web_image(
     query: str, *, judul: str = "", keterangan: str = ""
 ) -> WebImage | None:
-    """Tidak mengambil gambar dari Wikipedia/Wikimedia; ilustrasi memakai model gambar AI."""
+    """Cari 1 gambar edukatif bebas hak cipta dari Openverse API (tanpa API key).
+
+    Menyaring domain Wikipedia/Wikimedia serta situs stok ber-watermark, hanya
+    menerima gambar yang judul/tag-nya relevan dengan kata kunci subjek dan
+    beresolusi minimal 500×280 px. Mengembalikan `None` bila tidak ada yang
+    cocok agar pipeline otomatis fallback ke Seedream 5.0 Flash 2K.
+    """
+    if not settings.web_search_enabled:
+        return None
+
+    keywords = _extract_image_keywords(query)
+    if not keywords:
+        return None
+    search_q = " ".join(keywords[:4])
+
+    timeout = httpx.Timeout(settings.web_search_timeout, connect=4.0)
+    try:
+        async with httpx.AsyncClient(
+            headers={"User-Agent": _USER_AGENT}, timeout=timeout
+        ) as client:
+            resp = await client.get(
+                "https://api.openverse.org/v1/images/",
+                params={
+                    "q": search_q,
+                    "page_size": 8,
+                    "mature": "false",
+                    "aspect_ratio": "wide,square",
+                    "size": "medium,large",
+                },
+            )
+            if resp.status_code != 200:
+                return None
+            results = resp.json().get("results") or []
+
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                source_name = str(item.get("source") or "").lower()
+                if "wikimedia" in source_name or "wikipedia" in source_name:
+                    continue
+
+                img_url = str(item.get("url") or "").strip()
+                landing_url = str(
+                    item.get("foreign_landing_url") or img_url
+                ).strip()
+                if (
+                    not img_url.startswith(("https://", "http://"))
+                    or _is_blocked_url(img_url)
+                    or _is_blocked_url(landing_url)
+                ):
+                    continue
+                if img_url.lower().endswith(".svg"):
+                    continue
+                if not _openverse_is_relevant(keywords, item):
+                    continue
+
+                img_resp = await client.get(img_url, follow_redirects=True)
+                if img_resp.status_code != 200:
+                    continue
+                normalized = await asyncio.to_thread(
+                    _validate_and_normalize_image, img_resp.content
+                )
+                if not normalized:
+                    continue
+
+                raw_title = _clean_text(str(item.get("title") or ""))
+                return WebImage(
+                    judul=judul or raw_title or search_q,
+                    keterangan=keterangan or f"Ilustrasi: {judul or raw_title}",
+                    url=landing_url,
+                    image=normalized,
+                )
+    except Exception as exc:
+        logger.debug("Pencarian gambar Openverse gagal", error=str(exc)[:120])
+
     return None
 
 

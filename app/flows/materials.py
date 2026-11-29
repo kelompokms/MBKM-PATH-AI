@@ -12,6 +12,7 @@ dokumen, karena gambar adalah pelengkap, bukan isi.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -63,19 +64,81 @@ class MaterialRequest:
     cari_internet: bool = True
 
 
-def resolve_flags(request: MaterialRequest) -> dict[str, bool]:
-    """`kombinasi=true` menyalakan ketiga elemen sekaligus.
+_NEGASI_PREFIX = (
+    r"(?:tanpa|jangan(?:\s+(?:pakai|sertakan|buat|ada))?|"
+    r"tidak\s+(?:perlu|usah|pakai))\s+(?:\w+\s+){0,2}"
+)
 
-    Bila kombinasi mati, flag satu per satu yang berlaku. Ini satu-satunya
-    tempat aturan itu diterapkan, supaya model tidak pernah menerima flag
-    mentah dan menafsirkannya sendiri.
+_PROMPT_ELEMENT_PATTERNS: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {
+    "tabel": (
+        re.compile(
+            r"\b(tabel|table|matriks\s+perbandingan|daftar\s+perbandingan)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            _NEGASI_PREFIX + r"(tabel|table)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "diagram": (
+        re.compile(
+            r"\b(diagram|flowchart|flow\s*chart|bagan|peta\s+pikiran|"
+            r"peta\s+konsep|mind\s*map|skema\s+alur)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            _NEGASI_PREFIX
+            + r"(diagram|flowchart|flow\s*chart|bagan|peta\s+pikiran|mind\s*map)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "ilustrasi": (
+        re.compile(
+            r"\b(ilustrasi|gambar|visualisasi|foto|sketsa|infografis)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            _NEGASI_PREFIX + r"(ilustrasi|gambar|visualisasi|foto|sketsa)\b",
+            re.IGNORECASE,
+        ),
+    ),
+}
+
+
+def _requested_in_prompt(text: str, element: str) -> bool:
+    """True bila teks prompt menyebut elemen secara positif (tidak dinegasikan)."""
+    if not text:
+        return False
+    pos_re, neg_re = _PROMPT_ELEMENT_PATTERNS[element]
+    if not pos_re.search(text):
+        return False
+    return neg_re.search(text) is None
+
+
+def resolve_flags(request: MaterialRequest) -> dict[str, bool]:
+    """Tentukan elemen aktif dari flag form DAN permintaan eksplisit di teks prompt.
+
+    Urutan:
+    1. `kombinasi=true` menyalakan ketiga elemen sekaligus.
+    2. Jika flag form `false`, sistem tetap memeriksa `judul`, `pertanyaan`, dan
+       `deskripsi_materi` — bila pengguna menulis mis. "sertakan tabel,
+       flowchart, dan gambar", elemen tersebut otomatis dinyalakan (kecuali
+       dinegasikan seperti "tanpa gambar").
     """
     if request.kombinasi:
         return {"tabel": True, "diagram": True, "ilustrasi": True}
+
+    prompt_text = " ".join(
+        part.strip()
+        for part in (request.judul, request.pertanyaan, request.deskripsi_materi)
+        if part and part.strip()
+    )
     return {
-        "tabel": request.tabel,
-        "diagram": request.diagram,
-        "ilustrasi": request.ilustrasi,
+        "tabel": request.tabel or _requested_in_prompt(prompt_text, "tabel"),
+        "diagram": request.diagram or _requested_in_prompt(prompt_text, "diagram"),
+        "ilustrasi": (
+            request.ilustrasi or _requested_in_prompt(prompt_text, "ilustrasi")
+        ),
     }
 
 
@@ -172,13 +235,15 @@ async def _render_illustrations(
     jenjang: str | None,
     cari_internet: bool = True,
 ) -> list[IllustrationImage]:
-    """Buat ilustrasi yang 100% sesuai konteks materi.
+    """Buat ilustrasi yang sesuai konteks materi: Openverse + fallback Seedream 2K.
 
     Urutan:
-    1. Model gambar AI (`PATH_AI_MODEL_IMAGE`, mis. Seedream 5.0 Flash) sebagai
-       jalur utama dengan prompt yang diikat langsung ke judul & konsep materi.
-    2. Gambar utama artikel Wikipedia yang judulnya cocok persis sebagai
-       cadangan HANYA bila model gambar AI mati atau gagal.
+    1. Bila `cari_internet=True`, cari gambar bebas hak cipta di **Openverse**
+       memakai kata kunci bahasa Inggris dari `prompt_gambar` (dengan filter
+       relevansi ketat & non-Wikipedia).
+    2. Bila tidak ada gambar Openverse yang benar-benar relevan atau gagal
+       diunduh, otomatis fallback ke **`bytedance-seed/seedream-5-0-flash` (2K)**
+       dengan prompt berkonteks penuh + preset gaya jenjang.
     """
     if not output.ilustrasi:
         return []
@@ -187,6 +252,20 @@ async def _render_illustrations(
 
     async def one(spec: IllustrationSpec) -> IllustrationImage | None:
         async with semaphore:
+            if cari_internet:
+                web_img = await search_web_image(
+                    spec.prompt_gambar,
+                    judul=spec.judul,
+                    keterangan=spec.keterangan,
+                )
+                if web_img is not None:
+                    return IllustrationImage(
+                        judul=web_img.judul,
+                        keterangan=web_img.keterangan,
+                        image=web_img.image,
+                        sumber_url=web_img.url,
+                    )
+
             if settings.model_image:
                 contextual_prompt = _build_contextual_image_prompt(
                     spec, judul_materi=judul_materi, jenjang=jenjang
@@ -197,19 +276,6 @@ async def _render_illustrations(
                 if gambar:
                     return IllustrationImage(
                         judul=spec.judul, keterangan=spec.keterangan, image=gambar
-                    )
-
-            if cari_internet:
-                query = f"{judul_materi} {spec.judul}".strip()
-                web_img = await search_web_image(
-                    query, judul=spec.judul, keterangan=spec.keterangan
-                )
-                if web_img is not None:
-                    return IllustrationImage(
-                        judul=web_img.judul,
-                        keterangan=web_img.keterangan,
-                        image=web_img.image,
-                        sumber_url=web_img.url,
                     )
         return None
 

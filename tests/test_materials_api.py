@@ -498,6 +498,9 @@ async def test_generate_menyertakan_sumber_internet_dan_gambar_web(
         return _png()
 
     monkeypatch.setattr(materials_flow, "run_deep_research", fake_deep_research)
+    monkeypatch.setattr(
+        materials_flow, "search_web_image", lambda *a, **kw: asyncio.sleep(0, result=None)
+    )
     monkeypatch.setattr(llm, "generate_image", fake_image)
 
     response = await client.post(
@@ -611,3 +614,89 @@ async def test_generate_mendukung_banyak_tabel_diagram_dan_ilustrasi(
     assert job["result"]["elemen"]["tabel"] == 2
     assert job["result"]["elemen"]["diagram"] == 2
     assert job["result"]["elemen"]["ilustrasi"] == 2
+
+
+async def test_ilustrasi_openverse_dipakai_dan_sumbernya_dicatat(
+    client: httpx.AsyncClient, model_palsu, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jika Openverse menemukan gambar relevan, gambar itu dipakai & URL-nya dicatat."""
+    from app.flows import materials as materials_flow
+    from app.flows.research import DeepResearchResult
+    from app.ingest.web import WebImage
+
+    async def fake_deep_research(**kwargs):
+        return DeepResearchResult()
+
+    async def fake_openverse(query: str, **kwargs):
+        return WebImage(
+            judul="Kloroplas",
+            keterangan="Foto kloroplas dari Openverse",
+            url="https://openverse.org/image/chloroplast-123",
+            image=_png(),
+        )
+
+    monkeypatch.setattr(materials_flow, "run_deep_research", fake_deep_research)
+    monkeypatch.setattr(materials_flow, "search_web_image", fake_openverse)
+
+    response = await client.post(
+        "/v1/materials/generate",
+        headers=HEADERS,
+        data={
+            "judul": "Fotosintesis",
+            "ilustrasi": "true",
+            "cari_internet": "true",
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    assert job["result"]["elemen"]["ilustrasi"] == 1
+    urls = [s["url"] for s in job["result"]["sumber"]]
+    assert "https://openverse.org/image/chloroplast-123" in urls
+
+
+async def test_permintaan_elemen_lewat_teks_prompt_otomatis_aktif(
+    client: httpx.AsyncClient, model_palsu
+) -> None:
+    """Walau flag form false, menyebut tabel/flowchart/gambar di prompt tetap dibuat."""
+    response = await client.post(
+        "/v1/materials/generate",
+        headers=HEADERS,
+        data={
+            "judul": "Fotosintesis",
+            "deskripsi_materi": (
+                "Buat materi lengkap dengan tabel perbandingan, flowchart proses, "
+                "dan gambar ilustrasi kloroplas."
+            ),
+            "cari_internet": "false",
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    elemen = job["result"]["elemen"]
+    assert elemen["tabel"] >= 1
+    assert elemen["diagram"] >= 1
+    assert elemen["ilustrasi"] >= 1
+
+
+async def test_negasi_di_prompt_tidak_menyalakan_elemen(
+    client: httpx.AsyncClient, model_palsu
+) -> None:
+    """Menulis 'tanpa gambar' atau 'jangan pakai tabel' tidak menyalakan elemen."""
+    response = await client.post(
+        "/v1/materials/generate",
+        headers=HEADERS,
+        data={
+            "judul": "Fotosintesis",
+            "deskripsi_materi": "Jelaskan tanpa gambar, tanpa tabel, dan jangan pakai diagram.",
+            "cari_internet": "false",
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    elemen = job["result"]["elemen"]
+    assert elemen["tabel"] == 0
+    assert elemen["diagram"] == 0
+    assert elemen["ilustrasi"] == 0
