@@ -26,8 +26,60 @@ from pydantic import (
 )
 
 DiagramKind = Literal["alur", "peta_pikiran"]
+FlowSymbol = Literal[
+    "auto",
+    "terminal",
+    "proses",
+    "keputusan",
+    "input_output",
+    "subproses",
+    "persiapan",
+    "dokumen",
+    "penyimpanan",
+    "konektor",
+]
 ItemKind = Literal["objektif", "esai"]
 AiBand = Literal["Rendah", "Sedang", "Tinggi"]
+
+_FLOW_SYMBOL_ALIASES: dict[str, FlowSymbol] = {
+    "auto": "auto",
+    "terminal": "terminal",
+    "terminator": "terminal",
+    "mulai": "terminal",
+    "selesai": "terminal",
+    "start": "terminal",
+    "end": "terminal",
+    "stop": "terminal",
+    "proses": "proses",
+    "process": "proses",
+    "aksi": "proses",
+    "langkah": "proses",
+    "keputusan": "keputusan",
+    "decision": "keputusan",
+    "kondisi": "keputusan",
+    "cabang": "keputusan",
+    "percabangan": "keputusan",
+    "input_output": "input_output",
+    "input": "input_output",
+    "output": "input_output",
+    "io": "input_output",
+    "data": "input_output",
+    "subproses": "subproses",
+    "predefined_process": "subproses",
+    "subroutine": "subproses",
+    "persiapan": "persiapan",
+    "preparation": "persiapan",
+    "inisialisasi": "persiapan",
+    "dokumen": "dokumen",
+    "document": "dokumen",
+    "laporan": "dokumen",
+    "penyimpanan": "penyimpanan",
+    "storage": "penyimpanan",
+    "database": "penyimpanan",
+    "stored_data": "penyimpanan",
+    "konektor": "konektor",
+    "connector": "konektor",
+}
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -60,6 +112,15 @@ class TableSpec(BaseModel):
 class DiagramNode(BaseModel):
     id: str = Field(min_length=1, max_length=40)
     label: str = Field(min_length=1, max_length=120)
+    simbol: FlowSymbol = "auto"
+
+    @field_validator("simbol", mode="before")
+    @classmethod
+    def _normalisasi_simbol(cls, value: object) -> FlowSymbol:
+        if not isinstance(value, str):
+            return "auto"
+        key = value.strip().lower().replace("-", "_").replace(" ", "_")
+        return _FLOW_SYMBOL_ALIASES.get(key, "auto")
 
 
 class DiagramEdge(BaseModel):

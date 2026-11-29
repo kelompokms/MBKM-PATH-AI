@@ -13,7 +13,7 @@ from app.domain.schemas import (
     MaterialSection,
     TableSpec,
 )
-from app.engines.diagrams import build_layout
+from app.engines.diagrams import build_layout, split_flowchart_pages
 from app.render.pdf import build_material_pdf, build_report_pdf, pdf_page_count
 from app.render.pptx import build_material_pptx
 from PIL import Image as PilImage
@@ -323,3 +323,101 @@ def test_variasi_tema_pdf_dan_pptx_serta_sumber_gambar() -> None:
         )
         assert "Sumber gambar:" in slide_texts
         assert sumber_gambar in slide_texts
+
+
+def test_flowchart_ansi_iso_ortogonal_dan_bebas_tumpuk() -> None:
+    spec = DiagramSpec(
+        jenis="alur",
+        judul="Prosedur Pengujian Suhu Larutan",
+        nodes=[
+            DiagramNode(id="mulai", label="Mulai", simbol="terminal"),
+            DiagramNode(id="siap", label="Siapkan alat ukur", simbol="persiapan"),
+            DiagramNode(id="inp", label="Input suhu awal", simbol="input_output"),
+            DiagramNode(id="proc", label="Hitung selisih suhu", simbol="proses"),
+            DiagramNode(id="cek", label="Apakah suhu stabil?", simbol="keputusan"),
+            DiagramNode(id="db", label="Simpan ke basis data", simbol="penyimpanan"),
+            DiagramNode(id="dok", label="Cetak laporan hasil", simbol="dokumen"),
+            DiagramNode(id="akhir", label="Selesai", simbol="terminal"),
+        ],
+        edges=[
+            DiagramEdge(dari="mulai", ke="siap"),
+            DiagramEdge(dari="siap", ke="inp"),
+            DiagramEdge(dari="inp", ke="proc"),
+            DiagramEdge(dari="proc", ke="cek"),
+            DiagramEdge(dari="cek", ke="inp", label="Tidak"),
+            DiagramEdge(dari="cek", ke="db", label="Ya"),
+            DiagramEdge(dari="db", ke="dok"),
+            DiagramEdge(dari="dok", ke="akhir"),
+        ],
+    )
+
+    layout = build_layout(spec, max_width=491.0)
+    assert len(layout.boxes) == 8
+    assert len(layout.links) == 8
+
+    # 1) Nol tumpang tindih antar simbol.
+    for i, box_a in enumerate(layout.boxes):
+        for box_b in layout.boxes[i + 1 :]:
+            separated = (
+                box_a.x + box_a.width <= box_b.x + 1e-6
+                or box_b.x + box_b.width <= box_a.x + 1e-6
+                or box_a.y + box_a.height <= box_b.y + 1e-6
+                or box_b.y + box_b.height <= box_a.y + 1e-6
+            )
+            assert separated, f"Simbol {box_a.key} dan {box_b.key} saling menumpuk!"
+
+    # 2) Seluruh segmen garis flowchart wajib 100% ortogonal (horizontal/vertikal).
+    reverse_links = [lnk for lnk in layout.links if lnk.is_reverse]
+    assert len(reverse_links) == 1
+    assert reverse_links[0].source == "cek" and reverse_links[0].target == "inp"
+    assert len(reverse_links[0].points) >= 4
+
+    for lnk in layout.links:
+        assert len(lnk.points) >= 2
+        for (x1, y1), (x2, y2) in zip(lnk.points, lnk.points[1:], strict=False):
+            assert abs(x1 - x2) < 1e-3 or abs(y1 - y2) < 1e-3
+
+    # 3) PDF & PPTX merender legenda ANSI/ISO, label cabang, dan ujung panah nyata.
+    doc = MaterialDocument(
+        judul="Praktikum Pengukuran Suhu",
+        deskripsi_singkat="Langkah praktikum dengan flowchart standar ANSI/ISO.",
+        isi=[MaterialSection(judul="Prosedur", paragraf=["Ikuti alur pengujian."])],
+        kesimpulan=["Pengukuran berulang memastikan data akurat."],
+        diagrams=[spec],
+    )
+    pdf_bytes = build_material_pdf(doc)
+    assert pdf_bytes.startswith(b"%PDF")
+    pdf_text = _text_of(pdf_bytes)
+    assert "Standar ANSI/ISO:" in pdf_text
+    assert "Ya" in pdf_text and "Tidak" in pdf_text
+
+    pptx_bytes, _ = build_material_pptx(doc, jenjang="SMA Kelas X")
+    prs = Presentation(io.BytesIO(pptx_bytes))
+    all_xml = "\n".join(slide._element.xml for slide in prs.slides)
+    assert "tailEnd" in all_xml
+    slide_texts = "\n".join(
+        shape.text
+        for slide in prs.slides
+        for shape in slide.shapes
+        if shape.has_text_frame
+    )
+    assert "Simbol ANSI X3.5 / ISO 5807:" in slide_texts
+    assert "Ya" in slide_texts and "Tidak" in slide_texts
+
+
+def test_flowchart_panjang_dipecah_dengan_konektor_ansi() -> None:
+    nodes = [DiagramNode(id="n0", label="Mulai", simbol="terminal")]
+    nodes.extend(
+        DiagramNode(id=f"n{i}", label=f"Langkah {i}", simbol="proses")
+        for i in range(1, 8)
+    )
+    nodes.append(DiagramNode(id="n8", label="Selesai", simbol="terminal"))
+    edges = [DiagramEdge(dari=f"n{i}", ke=f"n{i + 1}") for i in range(8)]
+
+    spec = DiagramSpec(jenis="alur", judul="Alur Panjang", nodes=nodes, edges=edges)
+    parts = split_flowchart_pages(spec, max_layers=6)
+
+    assert len(parts) == 2
+    assert any(n.simbol == "konektor" and n.label == "A" for n in parts[0].nodes)
+    assert any(n.simbol == "konektor" and n.label == "A" for n in parts[1].nodes)
+

@@ -51,7 +51,7 @@ from app.domain.schemas import (
     ReviewSection,
     TableSpec,
 )
-from app.engines.diagrams import build_layout
+from app.engines.diagrams import build_layout, split_flowchart_pages
 from app.render import theme
 from app.render.flowables import DiagramFlowable, NumberedCanvas, footer_label
 
@@ -442,16 +442,35 @@ def _isi_section(
 def _diagram_block(
     diagram: DiagramSpec, pal: theme.ThemePalette | None = None
 ) -> list:
-    """Blok diagram; kosong bila tata letaknya tidak menghasilkan kotak."""
-    layout = build_layout(diagram, theme.CONTENT_WIDTH)
-    if not layout.boxes:
-        return []
-    jenis_lbl = "Peta Pikiran" if diagram.jenis == "peta_pikiran" else "Diagram Alur"
-    block = [_p(jenis_lbl, theme.SMALL), Spacer(1, 4)]
-    if diagram.judul:
-        block.append(_p(diagram.judul, theme.CAPTION))
-    block.append(DiagramFlowable(layout, palette=pal))
-    return [KeepTogether(block), Spacer(1, 10)]
+    """Blok diagram standar ANSI/ISO; otomatis pecah dengan konektor bila tinggi."""
+    pages = (
+        split_flowchart_pages(diagram, max_layers=8)
+        if diagram.jenis == "alur"
+        else [diagram]
+    )
+    output: list = []
+    for part in pages:
+        layout = build_layout(part, theme.CONTENT_WIDTH)
+        if not layout.boxes:
+            continue
+        jenis_lbl = (
+            "Peta Pikiran"
+            if part.jenis == "peta_pikiran"
+            else "Diagram Alur (Standar ANSI X3.5 / ISO 5807)"
+        )
+        block = [_p(jenis_lbl, theme.SMALL), Spacer(1, 4)]
+        if part.judul:
+            block.append(_p(part.judul, theme.CAPTION))
+        block.append(
+            DiagramFlowable(
+                layout,
+                palette=pal,
+                max_width=theme.CONTENT_WIDTH,
+                max_height=520.0,
+            )
+        )
+        output.extend([KeepTogether(block), Spacer(1, 10)])
+    return output
 
 
 def _ilustrasi_block(

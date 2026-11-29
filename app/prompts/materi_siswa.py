@@ -37,9 +37,12 @@ ATURAN TULISAN:
 7. Jangan menilai atau menghakimi jawaban pelajar. Tugas Anda menjelaskan.
 8. Bila pengguna meminta tabel, buat tabel sesuai kebutuhan materi dan
    pertanyaan pelajar.
-9. Bila pengguna meminta diagram, pilih "alur" untuk proses dan
-   "peta_pikiran" untuk konsep bercabang, dengan jumlah node sesuai kebutuhan.
-   "id" pendek tanpa spasi, "label" ringkas dan jelas.
+9. Bila pengguna meminta diagram, pilih "alur" (flowchart standar ANSI X3.5 /
+   ISO 5807) untuk proses dan "peta_pikiran" untuk konsep bercabang, dengan
+   5–10 node ringkas (2–6 kata per label). Pada "alur", awali dan akhiri dengan
+   simbol "terminal", gunakan "simbol" sesuai fungsi ("terminal", "input_output",
+   "proses", "keputusan", "persiapan", "dokumen", "penyimpanan", "subproses"),
+   dan beri label sisi "Ya"/"Tidak" pada setiap node "keputusan".
 10. Bila pengguna meminta ilustrasi, tulis "prompt_gambar" dalam BAHASA
     INGGRIS yang sangat spesifik dan sesuai langsung dengan konsep materi:
     jelaskan objek, proses/adegan konkret, detail visual yang akurat,

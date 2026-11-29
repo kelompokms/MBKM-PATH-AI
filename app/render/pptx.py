@@ -17,12 +17,31 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 from app.domain.documents import IllustrationImage, MaterialDocument, SumberRujukan
 from app.domain.schemas import DiagramSpec, MaterialSection, TableSpec
-from app.engines.diagrams import build_layout
+from app.engines.diagrams import (
+    SYMBOL_LEGEND_LABELS,
+    Box,
+    build_layout,
+    split_flowchart_pages,
+)
 from app.render.theme import ThemePalette, pick_palette
+
+_ANSI_PPTX_SHAPES: dict[str, MSO_SHAPE] = {
+    "terminal": MSO_SHAPE.FLOWCHART_TERMINATOR,
+    "proses": MSO_SHAPE.FLOWCHART_PROCESS,
+    "keputusan": MSO_SHAPE.FLOWCHART_DECISION,
+    "input_output": MSO_SHAPE.FLOWCHART_DATA,
+    "subproses": MSO_SHAPE.FLOWCHART_PREDEFINED_PROCESS,
+    "persiapan": MSO_SHAPE.FLOWCHART_PREPARATION,
+    "dokumen": MSO_SHAPE.FLOWCHART_DOCUMENT,
+    "penyimpanan": MSO_SHAPE.FLOWCHART_MAGNETIC_DISK,
+    "konektor": MSO_SHAPE.FLOWCHART_CONNECTOR,
+    "mindmap": MSO_SHAPE.ROUNDED_RECTANGLE,
+}
 
 PPTX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -436,22 +455,86 @@ def _add_table_slide(
                 p.font.color.rgb = c.ink
 
 
+def _attach_arrowhead(connector: Any) -> None:
+    """Tambahkan ujung panah segitiga standar pada garis konektor python-pptx."""
+    ln = connector.line._get_or_add_ln()
+    tail = OxmlElement("a:tailEnd")
+    tail.set("type", "triangle")
+    tail.set("w", "med")
+    tail.set("len", "med")
+    ln.append(tail)
+
+
+def _style_pptx_diagram_box(
+    shape: Any, box: Box, *, c: _SlideColors
+) -> RGBColor:
+    shape.fill.solid()
+    if box.shape == "mindmap":
+        if box.level == 0:
+            shape.fill.fore_color.rgb = c.accent
+            shape.line.color.rgb = c.accent_dark
+            return _WHITE
+        if box.level == 1:
+            shape.fill.fore_color.rgb = c.accent_soft
+            shape.line.color.rgb = c.accent
+            return c.ink
+        shape.fill.fore_color.rgb = c.soft
+        shape.line.color.rgb = c.rule
+        return c.ink
+
+    if box.shape == "terminal":
+        shape.fill.fore_color.rgb = c.accent
+        shape.line.color.rgb = c.accent_dark
+        return _WHITE
+    if box.shape == "keputusan":
+        shape.fill.fore_color.rgb = c.accent_soft
+        shape.line.color.rgb = c.accent_dark
+        return c.ink
+    if box.shape in {"input_output", "dokumen", "penyimpanan"}:
+        shape.fill.fore_color.rgb = c.soft
+        shape.line.color.rgb = c.accent
+        return c.ink
+    if box.shape == "konektor":
+        shape.fill.fore_color.rgb = c.accent_soft
+        shape.line.color.rgb = c.accent_dark
+        return c.accent_dark
+    shape.fill.fore_color.rgb = _WHITE
+    shape.line.color.rgb = c.accent
+    return c.ink
+
+
 def _add_diagram_slide(
     prs: Any, layout: Any, diagram: DiagramSpec, *, c: _SlideColors
 ) -> None:
-    """Gambar peta pikiran / flowchart memakai koordinat bebas tumpuk `build_layout`."""
+    """Gambar flowchart ANSI X3.5 / ISO 5807 dan peta pikiran bebas tumpuk."""
+    pages = (
+        split_flowchart_pages(diagram, max_layers=6)
+        if diagram.jenis == "alur"
+        else [diagram]
+    )
+    for part in pages:
+        _render_single_diagram_slide(prs, layout, part, c=c)
+
+
+def _render_single_diagram_slide(
+    prs: Any, layout: Any, diagram: DiagramSpec, *, c: _SlideColors
+) -> None:
     slide = prs.slides.add_slide(layout)
     judul = diagram.judul or "Diagram Materi"
-    jenis_label = "Peta Pikiran" if diagram.jenis == "peta_pikiran" else "Diagram Alur"
+    is_flow = diagram.jenis == "alur"
+    jenis_label = (
+        "Diagram Alur — Standar ANSI X3.5 / ISO 5807"
+        if is_flow
+        else "Peta Pikiran"
+    )
     _add_header(slide, judul, subtitle=jenis_label, c=c)
 
     area_x = _MARGIN_X
-    area_y = Inches(1.55)
+    area_y = Inches(1.48)
     area_w = _CONTENT_W
-    area_h = Inches(5.25)
+    area_h = Inches(4.92) if is_flow else Inches(5.32)
 
-    # Hitung tata letak vektor lalu skalakan mulus ke area slide PPTX.
-    computed = build_layout(diagram, max_width=660.0)
+    computed = build_layout(diagram, max_width=760.0)
     if not computed.boxes:
         return
 
@@ -461,46 +544,116 @@ def _add_diagram_slide(
     offset_x = int(area_x + (area_w - src_w * scale) / 2)
     offset_y = int(area_y + (area_h - src_h * scale) / 2)
 
-    for link in computed.links:
-        sx = int(offset_x + link.start[0] * scale)
-        sy = int(offset_y + link.start[1] * scale)
-        ex = int(offset_x + link.end[0] * scale)
-        ey = int(offset_y + link.end[1] * scale)
-        conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, sx, sy, ex, ey)
-        conn.line.color.rgb = c.muted
-        conn.line.width = Pt(1.5)
+    # 1 pt = 12700 EMU; hitung rasio font terhadap skala aktual agar tidak meluber.
+    scale_ratio = scale / 12700.0
+    box_font_pt = max(8.5, min(13.0, round(8.5 * scale_ratio, 1)))
+    lbl_font_pt = max(8.0, min(11.0, round(7.5 * scale_ratio, 1)))
 
+    # 1) Gambar garis penghubung ortogonal dengan ujung panah nyata.
+    label_pills: list[tuple[str, tuple[float, float]]] = []
+    for link in computed.links:
+        pts = link.points if len(link.points) >= 2 else [link.start, link.end]
+        line_color = c.accent_dark if link.is_reverse else c.muted
+        segments = [
+            (pts[i], pts[i + 1])
+            for i in range(len(pts) - 1)
+            if abs(pts[i][0] - pts[i + 1][0]) > 0.2
+            or abs(pts[i][1] - pts[i + 1][1]) > 0.2
+        ]
+        for seg_idx, (p_start, p_end) in enumerate(segments):
+            sx = int(offset_x + p_start[0] * scale)
+            sy = int(offset_y + p_start[1] * scale)
+            ex = int(offset_x + p_end[0] * scale)
+            ey = int(offset_y + p_end[1] * scale)
+            conn = slide.shapes.add_connector(
+                MSO_CONNECTOR.STRAIGHT, sx, sy, ex, ey
+            )
+            conn.line.color.rgb = line_color
+            conn.line.width = Pt(1.6)
+            if seg_idx == len(segments) - 1:
+                _attach_arrowhead(conn)
+
+        if link.label and link.label_pos is not None:
+            label_pills.append((link.label, link.label_pos))
+
+    # 2) Gambar simbol ANSI/ISO tepat sesuai kotak terukur (nol tumpang tindih).
     for box in computed.boxes:
         left = int(offset_x + box.x * scale)
         top = int(offset_y + box.y * scale)
-        w = max(Inches(0.75), int(box.width * scale))
-        h = max(Inches(0.4), int(box.height * scale))
+        w = max(1, int(box.width * scale))
+        h = max(1, int(box.height * scale))
+        mso_type = _ANSI_PPTX_SHAPES.get(box.shape, MSO_SHAPE.FLOWCHART_PROCESS)
 
-        shape = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, left, top, w, h)
-        shape.fill.solid()
-        if box.level == 0:
-            shape.fill.fore_color.rgb = c.accent
-            shape.line.color.rgb = c.accent_dark
-            txt_color = _WHITE
-        elif box.level == 1:
-            shape.fill.fore_color.rgb = c.accent_soft
-            shape.line.color.rgb = c.accent
-            txt_color = c.ink
-        else:
-            shape.fill.fore_color.rgb = c.soft
-            shape.line.color.rgb = c.rule
-            txt_color = c.ink
-        shape.line.width = Pt(1.3)
+        shape = slide.shapes.add_shape(mso_type, left, top, w, h)
+        txt_color = _style_pptx_diagram_box(shape, box, c=c)
+        shape.line.width = Pt(1.4)
 
         tf = shape.text_frame
         tf.word_wrap = True
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        pad_x = Inches(0.02) if box.shape in {"keputusan", "konektor"} else Inches(0.05)
+        tf.margin_left = pad_x
+        tf.margin_right = pad_x
+        tf.margin_top = Inches(0.02)
+        tf.margin_bottom = Inches(0.02)
         p = tf.paragraphs[0]
         p.alignment = PP_ALIGN.CENTER
-        p.text = " ".join(box.lines)
+        p.text = "\n".join(box.lines)
         p.font.name = _FONT
-        p.font.size = Pt(12 if len(computed.boxes) > 8 else 13)
-        p.font.bold = box.level <= 1
+        p.font.size = Pt(box_font_pt)
+        p.font.bold = box.shape in {"terminal", "keputusan", "konektor"} or (
+            box.shape == "mindmap" and box.level <= 1
+        )
         p.font.color.rgb = txt_color
+
+    # 3) Gambar label cabang ("Ya"/"Tidak") di lapisan teratas agar tajam.
+    for text_lbl, pos in label_pills:
+        lx = int(offset_x + pos[0] * scale)
+        ly = int(offset_y + pos[1] * scale)
+        lw = max(Inches(0.42), int((len(text_lbl) * 6.5 + 14) * scale))
+        lh = max(Inches(0.22), int(14.0 * scale))
+        pill = slide.shapes.add_shape(
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            int(lx - lw / 2),
+            int(ly - lh / 2),
+            lw,
+            lh,
+        )
+        pill.fill.solid()
+        pill.fill.fore_color.rgb = _WHITE
+        pill.line.color.rgb = c.rule
+        pill.line.width = Pt(0.75)
+        tf_l = pill.text_frame
+        tf_l.word_wrap = False
+        tf_l.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf_l.margin_left = Inches(0.02)
+        tf_l.margin_right = Inches(0.02)
+        tf_l.margin_top = Inches(0.01)
+        tf_l.margin_bottom = Inches(0.01)
+        p_l = tf_l.paragraphs[0]
+        p_l.alignment = PP_ALIGN.CENTER
+        p_l.text = text_lbl
+        p_l.font.name = _FONT
+        p_l.font.size = Pt(lbl_font_pt)
+        p_l.font.bold = True
+        p_l.font.color.rgb = c.accent_dark
+
+    # 3) Bilah legenda simbol ANSI/ISO di bagian bawah slide flowchart.
+    if is_flow:
+        used = computed.used_shapes()
+        if used:
+            legend_text = "Simbol ANSI X3.5 / ISO 5807:  " + "  ·  ".join(
+                SYMBOL_LEGEND_LABELS[s] for s in used
+            )
+            leg = slide.shapes.add_textbox(
+                _MARGIN_X, Inches(6.55), _CONTENT_W, Inches(0.4)
+            )
+            p_leg = leg.text_frame.paragraphs[0]
+            p_leg.alignment = PP_ALIGN.CENTER
+            p_leg.text = legend_text
+            p_leg.font.name = _FONT
+            p_leg.font.size = Pt(10)
+            p_leg.font.color.rgb = c.muted
 
 
 def _add_illustration_slide(

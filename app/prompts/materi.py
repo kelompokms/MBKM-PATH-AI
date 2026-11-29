@@ -33,8 +33,25 @@ Aturan yang WAJIB dipatuhi:
    ("peta_pikiran") SEBANYAK yang dibutuhkan untuk menjelaskan proses, tahapan,
    maupun percabangan konsep di dalam materi — TIDAK dibatasi hanya 1 diagram!
    Masukkan seluruh diagram ke dalam array "diagrams". Setiap node memiliki "id"
-   pendek tanpa spasi (huruf kecil, mis. "tahap1") dan "label" yang ringkas dan
-   jelas. Sisi menghubungkan id yang benar-benar ada.
+   pendek tanpa spasi (huruf kecil, mis. "tahap1") dan "label" ringkas (2–6 kata)
+   yang jelas. Sisi menghubungkan id yang benar-benar ada.
+   KHUSUS untuk flowchart ("jenis": "alur"), WAJIB mengikuti standar ANSI X3.5-1970
+   dan ISO 5807:1985:
+   - Awali dengan simbol "terminal" (mis. "Mulai") dan akhiri dengan "terminal"
+     (mis. "Selesai").
+   - Beri bidang "simbol" yang tepat pada setiap node sesuai fungsinya:
+     * "terminal"     : titik awal / akhir (Mulai, Selesai)
+     * "input_output" : masukan / keluaran data (Input data, Tampilkan hasil)
+     * "proses"       : langkah pengolahan / operasi (Hitung rata-rata, Campur zat)
+     * "keputusan"    : percabangan syarat Ya/Tidak (Apakah suhu > 100°C?)
+     * "persiapan"    : inisialisasi / pengaturan awal (Siapkan alat & bahan)
+     * "subproses"    : prosedur / sub-proses terdefinisi
+     * "dokumen"      : keluaran dokumen / laporan tertulis
+     * "penyimpanan"  : penyimpanan data / basis data
+   - Setiap node "keputusan" WAJIB berupa pertanyaan singkat dengan 2+ sisi keluar
+     berlabel jelas (mis. "Ya" dan "Tidak").
+   - Jaga setiap flowchart tetap fokus & mudah dibaca (5–11 node per diagram);
+     bila proses panjang, pecah menjadi beberapa flowchart terpisah.
 9. Bila pengguna meminta ilustrasi, buat ilustrasi SEBANYAK yang sesuai dengan
    permintaan pengguna dan kebutuhan visual setiap bagian materi — TIDAK dibatasi
    hanya 1 ilustrasi! Setiap ilustrasi WAJIB 100% relevan dengan topik utama
@@ -75,7 +92,13 @@ Bentuk keluaran JSON:
     {
       "jenis": "alur",
       "judul": "string",
-      "nodes": [{"id": "string", "label": "string"}],
+      "nodes": [
+        {
+          "id": "string",
+          "label": "string",
+          "simbol": "terminal|input_output|proses|keputusan|persiapan|dokumen"
+        }
+      ],
       "edges": [{"dari": "string", "ke": "string", "label": "string"}]
     }
   ],
