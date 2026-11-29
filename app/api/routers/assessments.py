@@ -76,6 +76,19 @@ class JawabanForm:
     manifest_berkas: UploadFile | None
 
 
+def _pecah_daftar_swagger(nilai: list[str], jumlah_berkas: int) -> list[str]:
+    """Tangani bug Swagger UI yang menggabung array<string> multipart dengan koma.
+
+    Di Swagger UI, mengisi 5 kotak `email` atau `nama` pada `multipart/form-data`
+    terkirim sebagai 1 field `a,b,c,d,e`. Bila jumlah berkas > 1 dan field hanya
+    berisi 1 elemen berkoma, pecah menjadi daftar terpisah; pengiriman normal
+    (banyak field terpisah) tidak disentuh sama sekali.
+    """
+    if jumlah_berkas > 1 and len(nilai) == 1 and "," in nilai[0]:
+        return [bagian.strip() for bagian in nilai[0].split(",")]
+    return nilai
+
+
 async def jawaban_form(
     jawaban_zip: UploadFile | None = File(
         default=None,
@@ -110,10 +123,11 @@ async def jawaban_form(
     ),
 ) -> JawabanForm:
     """Kumpulkan kolom jawaban siswa menjadi satu nilai."""
+    jumlah = len(jawaban_siswa)
     return JawabanForm(
         berkas=jawaban_siswa,
-        email=email,
-        nama=nama,
+        email=_pecah_daftar_swagger(email, jumlah),
+        nama=_pecah_daftar_swagger(nama, jumlah),
         zip_berkas=jawaban_zip,
         manifest_berkas=jawaban_manifest,
     )

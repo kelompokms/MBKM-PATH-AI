@@ -861,3 +861,23 @@ async def test_openapi_jawaban_siswa_berformat_binary(
 
     assert jawaban_siswa["type"] == "array"
     assert jawaban_siswa["items"]["format"] == "binary"
+
+
+async def test_swagger_array_string_bergabung_koma_tetap_diterima(
+    client: httpx.AsyncClient, model_asesmen
+) -> None:
+    """Swagger UI menggabung array<string> multipart dengan koma; harus otomatis dipecah."""
+    response = await client.post(
+        "/v1/assessments/similarity",
+        headers=HEADERS,
+        data={
+            **IDENTITAS,
+            "email": "ani@sekolah.id,budi@sekolah.id,citra@sekolah.id",
+            "nama": "Ani Pratiwi,Budi Santoso,Citra Dewi",
+        },
+        files=_berkas_per_siswa(),
+    )
+    assert response.status_code == 202, response.text
+    job = await tunggu_job(client, response.json()["job_id"])
+    assert job["status"] == "done", job
+    assert len(job["result"]["siswa"]) == 3
