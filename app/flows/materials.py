@@ -147,7 +147,10 @@ def _build_contextual_image_prompt(
     judul_materi: str,
     jenjang: str | None,
 ) -> str:
-    """Ikat prompt gambar dengan konteks persis materi agar 100% relevan."""
+    """Ikat prompt gambar dengan konteks materi + preset gaya jenjang & anti-teks."""
+    from educational_illustrator.config import NEGATIVE_CONSTRAINTS, get_style_preset
+
+    style = get_style_preset(jenjang, judul_materi)
     parts = [f'Educational illustration specifically for the lesson: "{judul_materi}".']
     if jenjang:
         parts.append(f"Target student level: {jenjang}.")
@@ -156,6 +159,8 @@ def _build_contextual_image_prompt(
     if spec.keterangan:
         parts.append(f"Concept to depict clearly: {spec.keterangan}.")
     parts.append(f"Visual scene description: {spec.prompt_gambar}")
+    parts.append(f"Style preset: {style}.")
+    parts.append(f"Constraints: {NEGATIVE_CONSTRAINTS}.")
     return "\n".join(parts)
 
 

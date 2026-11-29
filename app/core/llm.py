@@ -750,7 +750,10 @@ class LLMGateway:
             ],
             temperature=_IMAGE_TEMPERATURE,
             max_tokens=_IMAGE_MAX_TOKENS,
-            extra_body={"modalities": _IMAGE_MODALITIES},
+            extra_body={
+                "modalities": _IMAGE_MODALITIES,
+                "image_config": {"aspect_ratio": aspect, "image_size": "2K"},
+            },
         )
         return await self._call_with_retry(request, model)
 
