@@ -13,8 +13,11 @@ from app.domain.schemas import (
     MaterialSection,
     TableSpec,
 )
+from app.engines.diagrams import build_layout
 from app.render.pdf import build_material_pdf, build_report_pdf, pdf_page_count
+from app.render.pptx import build_material_pptx
 from PIL import Image as PilImage
+from pptx import Presentation
 
 
 def _text_of(pdf_bytes: bytes) -> str:
@@ -182,3 +185,141 @@ def test_diagram_peta_pikiran_tidak_error() -> None:
     pdf = build_material_pdf(document)
 
     assert pdf.startswith(b"%PDF")
+
+
+def test_peta_pikiran_bertingkat_bebas_tumpuk_dan_muat_halaman() -> None:
+    spec = DiagramSpec(
+        jenis="peta_pikiran",
+        judul="Klasifikasi Makhluk Hidup",
+        nodes=[
+            DiagramNode(id="root", label="Makhluk Hidup"),
+            DiagramNode(id="b1", label="Tumbuhan"),
+            DiagramNode(id="b2", label="Hewan"),
+            DiagramNode(id="b3", label="Jamur"),
+            DiagramNode(id="l1", label="Berbiji"),
+            DiagramNode(id="l2", label="Paku-pakuan"),
+            DiagramNode(id="l3", label="Vertebrata"),
+            DiagramNode(id="l4", label="Avertebrata"),
+            DiagramNode(id="l5", label="Uniseluler"),
+            DiagramNode(id="l6", label="Multiseluler"),
+        ],
+        edges=[
+            DiagramEdge(dari="root", ke="b1"),
+            DiagramEdge(dari="root", ke="b2"),
+            DiagramEdge(dari="root", ke="b3"),
+            DiagramEdge(dari="b1", ke="l1"),
+            DiagramEdge(dari="b1", ke="l2"),
+            DiagramEdge(dari="b2", ke="l3"),
+            DiagramEdge(dari="b2", ke="l4"),
+            DiagramEdge(dari="b3", ke="l5"),
+            DiagramEdge(dari="b3", ke="l6"),
+        ],
+    )
+
+    max_width = 491.0
+    layout = build_layout(spec, max_width=max_width)
+
+    assert len(layout.boxes) == 10
+    assert len(layout.links) == 9
+
+    root_box = layout.box("root")
+    assert root_box is not None and root_box.level == 0
+    for bid in ("b1", "b2", "b3"):
+        box = layout.box(bid)
+        assert box is not None and box.level == 1
+    for lid in ("l1", "l2", "l3", "l4", "l5", "l6"):
+        box = layout.box(lid)
+        assert box is not None and box.level == 2
+
+    for box in layout.boxes:
+        assert box.x >= -1e-6
+        assert box.x + box.width <= max_width + 1.0
+
+    for i, box_a in enumerate(layout.boxes):
+        for box_b in layout.boxes[i + 1 :]:
+            separated = (
+                box_a.x + box_a.width <= box_b.x + 1e-6
+                or box_b.x + box_b.width <= box_a.x + 1e-6
+                or box_a.y + box_a.height <= box_b.y + 1e-6
+                or box_b.y + box_b.height <= box_a.y + 1e-6
+            )
+            assert separated, f"Kotak {box_a.key} dan {box_b.key} saling menumpuk!"
+
+
+def test_variasi_tema_pdf_dan_pptx_serta_sumber_gambar() -> None:
+    sumber_gambar = "https://openverse.org/image/contoh-diagram-hidrologi"
+    for tema_nama in ("samudra", "rimba", "terakota", "violet", "minimalis"):
+        document = MaterialDocument(
+            judul=f"Siklus Air ({tema_nama})",
+            deskripsi_singkat="Penjelasan siklus air lengkap dengan visual terselip.",
+            tema=tema_nama,
+            isi=[
+                MaterialSection(
+                    judul="Tahap Penguapan",
+                    paragraf=["Air permukaan menguap akibat energi panas matahari."],
+                    poin=["Evaporasi dari laut", "Transpirasi dari tumbuhan"],
+                ),
+                MaterialSection(
+                    judul="Tahap Kondensasi dan Presipitasi",
+                    paragraf=["Uap air mendingin menjadi awan lalu turun sebagai hujan."],
+                    poin=["Pembentukan awan", "Hujan dan infiltrasi"],
+                ),
+            ],
+            kesimpulan=["Siklus air menjaga ketersediaan air tawar di bumi."],
+            diagrams=[
+                DiagramSpec(
+                    jenis="peta_pikiran",
+                    judul="Peta Pikiran Siklus Air",
+                    nodes=[
+                        DiagramNode(id="a", label="Siklus Air"),
+                        DiagramNode(id="b", label="Evaporasi"),
+                        DiagramNode(id="c", label="Kondensasi"),
+                        DiagramNode(id="d", label="Presipitasi"),
+                    ],
+                    edges=[
+                        DiagramEdge(dari="a", ke="b"),
+                        DiagramEdge(dari="a", ke="c"),
+                        DiagramEdge(dari="a", ke="d"),
+                    ],
+                ),
+                DiagramSpec(
+                    jenis="alur",
+                    judul="Alur Proses Hujan",
+                    nodes=[
+                        DiagramNode(id="s1", label="Penguapan"),
+                        DiagramNode(id="s2", label="Awan"),
+                        DiagramNode(id="s3", label="Hujan"),
+                    ],
+                    edges=[
+                        DiagramEdge(dari="s1", ke="s2"),
+                        DiagramEdge(dari="s2", ke="s3"),
+                    ],
+                ),
+            ],
+            ilustrasi=[
+                IllustrationImage(
+                    judul="Diagram Siklus Hidrologi",
+                    keterangan="Ilustrasi alur penguapan hingga hujan.",
+                    image=_png(),
+                    sumber_url=sumber_gambar,
+                )
+            ],
+        )
+
+        pdf_bytes = build_material_pdf(document)
+        assert pdf_bytes.startswith(b"%PDF")
+        pdf_text = _text_of(pdf_bytes)
+        assert "Sumber gambar:" in pdf_text
+        assert sumber_gambar in pdf_text
+
+        pptx_bytes, slide_count = build_material_pptx(document, jenjang="SMP Kelas VII")
+        prs = Presentation(io.BytesIO(pptx_bytes))
+        assert slide_count == len(prs.slides) >= 6
+        slide_texts = "\n".join(
+            shape.text
+            for slide in prs.slides
+            for shape in slide.shapes
+            if shape.has_text_frame
+        )
+        assert "Sumber gambar:" in slide_texts
+        assert sumber_gambar in slide_texts

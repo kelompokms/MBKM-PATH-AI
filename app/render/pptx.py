@@ -1,9 +1,10 @@
 """Penyusunan materi ajar dalam bentuk presentasi PowerPoint (.pptx).
 
-Menggunakan palet warna yang sama dengan `theme.py` agar materi PDF dan PPTX
-terlihat berasal dari sistem yang sama. Seluruh slide disusun dengan ukuran
-layar lebar 16:9 (13,33 × 7,5 inci) dan bentuk native PowerPoint sehingga guru
-dapat menyunting teks, tabel, maupun kotak diagram secara langsung.
+Menggunakan 5 variasi tema dari `theme.py` (`samudra`, `rimba`, `terakota`,
+`violet`, `minimalis`), menyebar diagram & ilustrasi secara alami di sela-sela
+bagian materi, memakai mesin koordinat `build_layout` untuk peta pikiran dan
+flowchart tanpa tumpuk, serta mencantumkan tautan sumber klikable pada gambar
+web dan slide referensi.
 """
 
 from __future__ import annotations
@@ -14,26 +15,20 @@ from typing import Any
 from PIL import Image as PilImage
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
 from app.domain.documents import IllustrationImage, MaterialDocument, SumberRujukan
 from app.domain.schemas import DiagramSpec, MaterialSection, TableSpec
+from app.engines.diagrams import build_layout
+from app.render.theme import ThemePalette, pick_palette
 
 PPTX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 )
 
-# --- Palet (seragam dengan theme.py) -----------------------------------------
-_INK = RGBColor(0x1A, 0x22, 0x33)
-_MUTED = RGBColor(0x5A, 0x64, 0x72)
-_ACCENT = RGBColor(0x2B, 0x5F, 0x8C)
-_ACCENT_SOFT = RGBColor(0xE8, 0xF0, 0xF7)
-_RULE = RGBColor(0xC9, 0xD3, 0xDF)
-_SOFT = RGBColor(0xF4, 0xF6, 0xF9)
 _WHITE = RGBColor(0xFF, 0xFF, 0xFF)
-
 _FONT = "Calibri"
 _SLIDE_W = Inches(13.333)
 _SLIDE_H = Inches(7.5)
@@ -41,35 +36,77 @@ _MARGIN_X = Inches(0.8)
 _CONTENT_W = _SLIDE_W - 2 * _MARGIN_X
 
 
+class _SlideColors:
+    """Konversi palet hex `ThemePalette` menjadi RGBColor siap pakai python-pptx."""
+
+    def __init__(self, pal: ThemePalette) -> None:
+        self.pal = pal
+        self.ink = RGBColor(*pal.rgb(pal.ink_hex))
+        self.muted = RGBColor(*pal.rgb(pal.muted_hex))
+        self.accent = RGBColor(*pal.rgb(pal.accent_hex))
+        self.accent_dark = RGBColor(*pal.rgb(pal.accent_dark_hex))
+        self.accent_soft = RGBColor(*pal.rgb(pal.accent_soft_hex))
+        self.rule = RGBColor(*pal.rgb(pal.rule_hex))
+        self.soft = RGBColor(*pal.rgb(pal.soft_hex))
+
+
+def _interleave_visuals(
+    section_count: int,
+    diagrams: list[DiagramSpec],
+    illustrations: list[IllustrationImage],
+) -> dict[int, list[tuple[str, object]]]:
+    buckets: dict[int, list[tuple[str, object]]] = {
+        i: [] for i in range(max(1, section_count))
+    }
+    combined: list[tuple[str, object]] = []
+    for i in range(max(len(illustrations), len(diagrams))):
+        if i < len(illustrations):
+            combined.append(("ilustrasi", illustrations[i]))
+        if i < len(diagrams):
+            combined.append(("diagram", diagrams[i]))
+
+    for idx, item in enumerate(combined):
+        buckets[idx % max(1, section_count)].append(item)
+    return buckets
+
+
 def build_material_pptx(
     doc: MaterialDocument, *, jenjang: str | None = None
 ) -> tuple[bytes, int]:
-    """Susun presentasi .pptx dari `MaterialDocument`, kembalikan (bytes, jumlah_slide)."""
+    """Susun presentasi .pptx dengan tema bervariasi & visual terselip alami."""
     prs = Presentation()
     prs.slide_width = _SLIDE_W
     prs.slide_height = _SLIDE_H
     blank = prs.slide_layouts[6]
 
-    _add_cover_slide(prs, blank, doc, jenjang=jenjang)
+    pal = pick_palette(doc.tema, seed_text=doc.judul)
+    c = _SlideColors(pal)
+
+    _add_cover_slide(prs, blank, doc, jenjang=jenjang, c=c)
+
+    visual_buckets = _interleave_visuals(
+        len(doc.isi), doc.semua_diagram(), doc.ilustrasi
+    )
 
     for index, section in enumerate(doc.isi, start=1):
-        _add_section_slide(prs, blank, index, section)
+        _add_section_slide(prs, blank, index, section, c=c)
         for tbl in section.semua_tabel():
-            _add_table_slide(prs, blank, section.judul, tbl)
-
-    for diag in doc.semua_diagram():
-        _add_diagram_slide(prs, blank, diag)
-
-    for image in doc.ilustrasi:
-        _add_illustration_slide(prs, blank, image)
+            _add_table_slide(prs, blank, section.judul, tbl, c=c)
+        for kind, payload in visual_buckets.get(index - 1, []):
+            if kind == "diagram":
+                _add_diagram_slide(prs, blank, payload, c=c)  # type: ignore[arg-type]
+            else:
+                _add_illustration_slide(
+                    prs, blank, payload, c=c  # type: ignore[arg-type]
+                )
 
     if doc.kesimpulan:
-        _add_conclusion_slide(prs, blank, doc.kesimpulan)
+        _add_conclusion_slide(prs, blank, doc.kesimpulan, c=c)
 
     if doc.sumber:
-        _add_sources_slide(prs, blank, doc.sumber)
+        _add_sources_slide(prs, blank, doc.sumber, c=c)
 
-    _add_slide_numbers(prs)
+    _add_slide_numbers(prs, c=c)
 
     buffer = io.BytesIO()
     prs.save(buffer)
@@ -77,7 +114,7 @@ def build_material_pptx(
 
 
 # --------------------------------------------------------------------------- #
-# Penyusunan per jenis slide
+# Cover slide bervariasi sesuai tema
 # --------------------------------------------------------------------------- #
 
 
@@ -87,95 +124,147 @@ def _add_cover_slide(
     doc: MaterialDocument,
     *,
     jenjang: str | None,
+    c: _SlideColors,
 ) -> None:
     slide = prs.slides.add_slide(layout)
+    style = c.pal.header_style
 
-    # Pita aksen di sisi kiri dan garis tipis di atas.
-    stripe = slide.shapes.add_shape(
-        MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.35), _SLIDE_H
-    )
-    stripe.fill.solid()
-    stripe.fill.fore_color.rgb = _ACCENT
-    stripe.line.fill.background()
+    if style in {"banner", "split"}:
+        # Cover hero gelap berkelas dengan teks putih tajam.
+        bg = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), _SLIDE_W, _SLIDE_H
+        )
+        bg.fill.solid()
+        bg.fill.fore_color.rgb = c.accent_dark
+        bg.line.fill.background()
+
+        accent_panel = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE,
+            Inches(10.6),
+            Inches(0),
+            Inches(2.733),
+            _SLIDE_H,
+        )
+        accent_panel.fill.solid()
+        accent_panel.fill.fore_color.rgb = c.accent
+        accent_panel.line.fill.background()
+
+        title_color = _WHITE
+        desc_color = c.accent_soft
+        foot_color = c.accent_soft
+        left_x = Inches(0.95)
+        text_w = Inches(9.2)
+    elif style == "editorial":
+        # Cover split 2 panel editorial hangat.
+        left_panel = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(4.2), _SLIDE_H
+        )
+        left_panel.fill.solid()
+        left_panel.fill.fore_color.rgb = c.accent_dark
+        left_panel.line.fill.background()
+
+        tag_box = slide.shapes.add_textbox(
+            Inches(0.6), Inches(3.0), Inches(3.0), Inches(1.5)
+        )
+        tf_tag = tag_box.text_frame
+        tf_tag.word_wrap = True
+        p_tag = tf_tag.paragraphs[0]
+        p_tag.text = (jenjang or "MATERI AJAR").upper()
+        p_tag.font.name = _FONT
+        p_tag.font.size = Pt(20)
+        p_tag.font.bold = True
+        p_tag.font.color.rgb = _WHITE
+
+        title_color = c.ink
+        desc_color = c.muted
+        foot_color = c.muted
+        left_x = Inches(4.8)
+        text_w = Inches(7.7)
+    else:
+        # Cover terang modern dengan pita aksen kiri.
+        stripe = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.4), _SLIDE_H
+        )
+        stripe.fill.solid()
+        stripe.fill.fore_color.rgb = c.accent
+        stripe.line.fill.background()
+
+        title_color = c.ink
+        desc_color = c.muted
+        foot_color = c.muted
+        left_x = Inches(1.0)
+        text_w = Inches(11.3)
 
     y_cursor = Inches(1.45)
 
-    if jenjang and jenjang.strip():
+    if jenjang and jenjang.strip() and style != "editorial":
         badge = slide.shapes.add_shape(
             MSO_SHAPE.ROUNDED_RECTANGLE,
-            Inches(1.0),
+            left_x,
             y_cursor,
             Inches(3.4),
             Inches(0.45),
         )
         badge.fill.solid()
-        badge.fill.fore_color.rgb = _ACCENT_SOFT
+        badge_bg = c.accent if style in {"banner", "split"} else c.accent_soft
+        badge.fill.fore_color.rgb = badge_bg
         badge.line.fill.background()
-        tf_badge = badge.text_frame
-        tf_badge.word_wrap = True
-        p_badge = tf_badge.paragraphs[0]
+        p_badge = badge.text_frame.paragraphs[0]
         p_badge.text = jenjang.strip()
         p_badge.font.name = _FONT
         p_badge.font.size = Pt(14)
         p_badge.font.bold = True
-        p_badge.font.color.rgb = _ACCENT
+        p_badge.font.color.rgb = _WHITE if style in {"banner", "split"} else c.accent
         y_cursor += Inches(0.7)
 
-    # Judul utama
-    title_box = slide.shapes.add_textbox(
-        Inches(1.0), y_cursor, Inches(11.3), Inches(1.8)
-    )
+    title_box = slide.shapes.add_textbox(left_x, y_cursor, text_w, Inches(1.9))
     tf_title = title_box.text_frame
     tf_title.word_wrap = True
     p_title = tf_title.paragraphs[0]
     p_title.text = doc.judul
     p_title.font.name = _FONT
-    p_title.font.size = Pt(38)
+    p_title.font.size = Pt(36)
     p_title.font.bold = True
-    p_title.font.color.rgb = _INK
+    p_title.font.color.rgb = title_color
 
-    # Garis pemisah tipis
     rule = slide.shapes.add_shape(
         MSO_SHAPE.RECTANGLE,
-        Inches(1.0),
-        y_cursor + Inches(1.9),
+        left_x,
+        y_cursor + Inches(2.0),
         Inches(2.4),
         Inches(0.06),
     )
     rule.fill.solid()
-    rule.fill.fore_color.rgb = _ACCENT
+    rule.fill.fore_color.rgb = c.accent_soft if style in {"banner", "split"} else c.accent
     rule.line.fill.background()
 
-    # Deskripsi singkat
     desc_box = slide.shapes.add_textbox(
-        Inches(1.0), y_cursor + Inches(2.2), Inches(11.2), Inches(2.0)
+        left_x, y_cursor + Inches(2.25), text_w, Inches(2.1)
     )
     tf_desc = desc_box.text_frame
     tf_desc.word_wrap = True
     p_desc = tf_desc.paragraphs[0]
     p_desc.text = doc.deskripsi_singkat
     p_desc.font.name = _FONT
-    p_desc.font.size = Pt(18)
-    p_desc.font.color.rgb = _MUTED
+    p_desc.font.size = Pt(17)
+    p_desc.font.color.rgb = desc_color
 
-    # Footer cover
-    footer = slide.shapes.add_textbox(
-        Inches(1.0), Inches(6.75), Inches(6.0), Inches(0.4)
-    )
+    footer = slide.shapes.add_textbox(left_x, Inches(6.75), Inches(6.0), Inches(0.4))
     p_foot = footer.text_frame.paragraphs[0]
-    p_foot.text = "Materi Ajar — Disusun dengan PATH-AI"
+    p_foot.text = f"Materi Ajar ({c.pal.nama.capitalize()}) — Disusun dengan PATH-AI"
     p_foot.font.name = _FONT
     p_foot.font.size = Pt(11)
-    p_foot.font.color.rgb = _MUTED
+    p_foot.font.color.rgb = foot_color
 
 
-def _add_header(slide: Any, title: str, subtitle: str = "") -> None:
-    """Header seragam di bagian atas slide isi."""
+def _add_header(
+    slide: Any, title: str, *, c: _SlideColors, subtitle: str = ""
+) -> None:
     bar = slide.shapes.add_shape(
-        MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), _SLIDE_W, Inches(0.14)
+        MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), _SLIDE_W, Inches(0.16)
     )
     bar.fill.solid()
-    bar.fill.fore_color.rgb = _ACCENT
+    bar.fill.fore_color.rgb = c.accent
     bar.line.fill.background()
 
     box = slide.shapes.add_textbox(_MARGIN_X, Inches(0.38), _CONTENT_W, Inches(0.9))
@@ -185,16 +274,16 @@ def _add_header(slide: Any, title: str, subtitle: str = "") -> None:
     p = tf.paragraphs[0]
     p.text = title
     p.font.name = _FONT
-    p.font.size = Pt(26)
+    p.font.size = Pt(25)
     p.font.bold = True
-    p.font.color.rgb = _ACCENT
+    p.font.color.rgb = c.accent_dark
 
     if subtitle:
         p_sub = tf.add_paragraph()
         p_sub.text = subtitle
         p_sub.font.name = _FONT
         p_sub.font.size = Pt(13)
-        p_sub.font.color.rgb = _MUTED
+        p_sub.font.color.rgb = c.muted
 
     rule = slide.shapes.add_shape(
         MSO_SHAPE.RECTANGLE,
@@ -204,21 +293,68 @@ def _add_header(slide: Any, title: str, subtitle: str = "") -> None:
         Inches(0.02),
     )
     rule.fill.solid()
-    rule.fill.fore_color.rgb = _RULE
+    rule.fill.fore_color.rgb = c.rule
     rule.line.fill.background()
 
 
 def _add_section_slide(
-    prs: Any, layout: Any, index: int, section: MaterialSection
+    prs: Any, layout: Any, index: int, section: MaterialSection, *, c: _SlideColors
 ) -> None:
     slide = prs.slides.add_slide(layout)
-    _add_header(slide, f"{index}. {section.judul}")
+    _add_header(slide, f"{index}. {section.judul}", c=c)
+
+    # Variasi tata letak: bila ada paragraf DAN poin, susun 2 kolom (narasi + kartu poin).
+    if section.paragraf and section.poin:
+        left_w = Inches(6.2)
+        right_x = _MARGIN_X + left_w + Inches(0.45)
+        right_w = _CONTENT_W - left_w - Inches(0.45)
+
+        body = slide.shapes.add_textbox(_MARGIN_X, Inches(1.55), left_w, Inches(5.2))
+        tf_l = body.text_frame
+        tf_l.word_wrap = True
+        p_size = Pt(15) if len(section.paragraf) > 3 else Pt(16)
+        for idx, paragraf in enumerate(section.paragraf):
+            p = tf_l.paragraphs[0] if idx == 0 else tf_l.add_paragraph()
+            p.text = paragraf
+            p.font.name = _FONT
+            p.font.size = p_size
+            p.font.color.rgb = c.ink
+            p.space_after = Pt(10)
+
+        card = slide.shapes.add_shape(
+            MSO_SHAPE.ROUNDED_RECTANGLE, right_x, Inches(1.55), right_w, Inches(5.1)
+        )
+        card.fill.solid()
+        card.fill.fore_color.rgb = c.soft
+        card.line.color.rgb = c.rule
+        tf_r = card.text_frame
+        tf_r.word_wrap = True
+        tf_r.margin_left = Inches(0.28)
+        tf_r.margin_right = Inches(0.28)
+        tf_r.margin_top = Inches(0.25)
+
+        p_hdr = tf_r.paragraphs[0]
+        p_hdr.text = "Poin Penting"
+        p_hdr.font.name = _FONT
+        p_hdr.font.size = Pt(15)
+        p_hdr.font.bold = True
+        p_hdr.font.color.rgb = c.accent
+        p_hdr.space_after = Pt(8)
+
+        b_size = Pt(14) if len(section.poin) > 5 else Pt(15)
+        for poin in section.poin:
+            p = tf_r.add_paragraph()
+            p.text = f"•  {poin}"
+            p.font.name = _FONT
+            p.font.size = b_size
+            p.font.color.rgb = c.ink
+            p.space_after = Pt(7)
+        return
 
     body = slide.shapes.add_textbox(_MARGIN_X, Inches(1.5), _CONTENT_W, Inches(5.3))
     tf = body.text_frame
     tf.word_wrap = True
     first = True
-
     total_items = len(section.paragraf) + len(section.poin)
     font_size = Pt(15) if total_items > 6 else Pt(17)
 
@@ -228,7 +364,7 @@ def _add_section_slide(
         p.text = paragraf
         p.font.name = _FONT
         p.font.size = font_size
-        p.font.color.rgb = _INK
+        p.font.color.rgb = c.ink
         p.space_after = Pt(10)
 
     for poin in section.poin:
@@ -237,12 +373,17 @@ def _add_section_slide(
         p.text = f"•  {poin}"
         p.font.name = _FONT
         p.font.size = font_size
-        p.font.color.rgb = _INK
+        p.font.color.rgb = c.ink
         p.space_after = Pt(7)
 
 
 def _add_table_slide(
-    prs: Any, layout: Any, section_title: str, table_spec: TableSpec
+    prs: Any,
+    layout: Any,
+    section_title: str,
+    table_spec: TableSpec,
+    *,
+    c: _SlideColors,
 ) -> None:
     rows_per_slide = 10
     chunks = [
@@ -258,7 +399,7 @@ def _add_table_slide(
             if len(chunks) > 1
             else base_judul
         )
-        _add_header(slide, judul, subtitle=section_title)
+        _add_header(slide, judul, subtitle=section_title, c=c)
 
         n_rows = 1 + len(rows_data)
         n_cols = len(table_spec.kolom)
@@ -272,7 +413,7 @@ def _add_table_slide(
         for col_idx, header_text in enumerate(table_spec.kolom):
             cell = table.cell(0, col_idx)
             cell.fill.solid()
-            cell.fill.fore_color.rgb = _ACCENT
+            cell.fill.fore_color.rgb = c.accent
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
             p = cell.text_frame.paragraphs[0]
             p.text = str(header_text)
@@ -282,7 +423,7 @@ def _add_table_slide(
             p.font.color.rgb = _WHITE
 
         for row_idx, row in enumerate(rows_data, start=1):
-            bg = _SOFT if row_idx % 2 == 0 else _WHITE
+            bg = c.soft if row_idx % 2 == 0 else _WHITE
             for col_idx in range(n_cols):
                 cell = table.cell(row_idx, col_idx)
                 cell.fill.solid()
@@ -292,75 +433,81 @@ def _add_table_slide(
                 p.text = str(row[col_idx]) if col_idx < len(row) else ""
                 p.font.name = _FONT
                 p.font.size = Pt(13)
-                p.font.color.rgb = _INK
+                p.font.color.rgb = c.ink
 
 
-def _add_diagram_slide(prs: Any, layout: Any, diagram: DiagramSpec) -> None:
+def _add_diagram_slide(
+    prs: Any, layout: Any, diagram: DiagramSpec, *, c: _SlideColors
+) -> None:
+    """Gambar peta pikiran / flowchart memakai koordinat bebas tumpuk `build_layout`."""
     slide = prs.slides.add_slide(layout)
-    judul = diagram.judul or "Diagram Alur Materi"
+    judul = diagram.judul or "Diagram Materi"
     jenis_label = "Peta Pikiran" if diagram.jenis == "peta_pikiran" else "Diagram Alur"
-    _add_header(slide, judul, subtitle=jenis_label)
+    _add_header(slide, judul, subtitle=jenis_label, c=c)
 
-    nodes = diagram.nodes
-    cols = min(4, max(2, len(nodes)))
-    rows = (len(nodes) + cols - 1) // cols
+    area_x = _MARGIN_X
+    area_y = Inches(1.55)
+    area_w = _CONTENT_W
+    area_h = Inches(5.25)
 
-    gap_x = Inches(0.35)
-    gap_y = Inches(0.35)
-    box_w = (_CONTENT_W - gap_x * (cols - 1)) / cols
-    avail_h = (Inches(3.8) - gap_y * max(0, rows - 1)) / max(1, rows)
-    box_h = max(Inches(0.45), min(Inches(1.15), avail_h))
+    # Hitung tata letak vektor lalu skalakan mulus ke area slide PPTX.
+    computed = build_layout(diagram, max_width=660.0)
+    if not computed.boxes:
+        return
 
-    label_by_id = {node.id: node.label for node in nodes}
+    src_w = max(1.0, computed.width)
+    src_h = max(1.0, computed.height)
+    scale = min(area_w / src_w, area_h / src_h)
+    offset_x = int(area_x + (area_w - src_w * scale) / 2)
+    offset_y = int(area_y + (area_h - src_h * scale) / 2)
 
-    for idx, node in enumerate(nodes):
-        row = idx // cols
-        col = idx % cols
-        left = _MARGIN_X + col * (box_w + gap_x)
-        top = Inches(1.6) + row * (box_h + gap_y)
+    for link in computed.links:
+        sx = int(offset_x + link.start[0] * scale)
+        sy = int(offset_y + link.start[1] * scale)
+        ex = int(offset_x + link.end[0] * scale)
+        ey = int(offset_y + link.end[1] * scale)
+        conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, sx, sy, ex, ey)
+        conn.line.color.rgb = c.muted
+        conn.line.width = Pt(1.5)
 
-        shape = slide.shapes.add_shape(
-            MSO_SHAPE.ROUNDED_RECTANGLE, left, top, box_w, box_h
-        )
+    for box in computed.boxes:
+        left = int(offset_x + box.x * scale)
+        top = int(offset_y + box.y * scale)
+        w = max(Inches(0.75), int(box.width * scale))
+        h = max(Inches(0.4), int(box.height * scale))
+
+        shape = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, left, top, w, h)
         shape.fill.solid()
-        shape.fill.fore_color.rgb = _ACCENT_SOFT
-        shape.line.color.rgb = _ACCENT
-        shape.line.width = Pt(1.5)
+        if box.level == 0:
+            shape.fill.fore_color.rgb = c.accent
+            shape.line.color.rgb = c.accent_dark
+            txt_color = _WHITE
+        elif box.level == 1:
+            shape.fill.fore_color.rgb = c.accent_soft
+            shape.line.color.rgb = c.accent
+            txt_color = c.ink
+        else:
+            shape.fill.fore_color.rgb = c.soft
+            shape.line.color.rgb = c.rule
+            txt_color = c.ink
+        shape.line.width = Pt(1.3)
 
         tf = shape.text_frame
         tf.word_wrap = True
         p = tf.paragraphs[0]
         p.alignment = PP_ALIGN.CENTER
-        p.text = node.label
+        p.text = " ".join(box.lines)
         p.font.name = _FONT
-        p.font.size = Pt(14)
-        p.font.bold = True
-        p.font.color.rgb = _INK
-
-    if diagram.edges:
-        edges_box = slide.shapes.add_textbox(
-            _MARGIN_X, Inches(5.65), _CONTENT_W, Inches(1.25)
-        )
-        tf = edges_box.text_frame
-        tf.word_wrap = True
-        parts = []
-        for edge in diagram.edges[:8]:
-            dari = label_by_id.get(edge.dari, edge.dari)
-            ke = label_by_id.get(edge.ke, edge.ke)
-            tengah = f" ({edge.label})" if edge.label else ""
-            parts.append(f"{dari} →{tengah} {ke}")
-        p = tf.paragraphs[0]
-        p.text = "Alur: " + "  |  ".join(parts)
-        p.font.name = _FONT
-        p.font.size = Pt(13)
-        p.font.color.rgb = _MUTED
+        p.font.size = Pt(12 if len(computed.boxes) > 8 else 13)
+        p.font.bold = box.level <= 1
+        p.font.color.rgb = txt_color
 
 
 def _add_illustration_slide(
-    prs: Any, layout: Any, image: IllustrationImage
+    prs: Any, layout: Any, image: IllustrationImage, *, c: _SlideColors
 ) -> None:
     slide = prs.slides.add_slide(layout)
-    _add_header(slide, image.judul or "Ilustrasi")
+    _add_header(slide, image.judul or "Ilustrasi", c=c)
 
     try:
         with PilImage.open(io.BytesIO(image.image)) as pil_img:
@@ -372,7 +519,7 @@ def _add_illustration_slide(
         return
 
     max_w = Inches(10.5)
-    max_h = Inches(4.7)
+    max_h = Inches(4.55)
     aspect = width_px / max(1, height_px)
 
     if max_w / max_h > aspect:
@@ -383,32 +530,46 @@ def _add_illustration_slide(
         img_h = int(max_w / aspect)
 
     left = int((_SLIDE_W - img_w) / 2)
-    top = Inches(1.55) + int((max_h - img_h) / 2)
+    top = Inches(1.52) + int((max_h - img_h) / 2)
     slide.shapes.add_picture(png_buf, left, top, width=img_w, height=img_h)
 
     if image.keterangan or image.sumber_url:
         cap = slide.shapes.add_textbox(
-            _MARGIN_X, Inches(6.4), _CONTENT_W, Inches(0.6)
+            _MARGIN_X, Inches(6.22), _CONTENT_W, Inches(0.85)
         )
         tf = cap.text_frame
         tf.word_wrap = True
         p = tf.paragraphs[0]
         p.alignment = PP_ALIGN.CENTER
-        teks_ket = image.keterangan or image.judul
+        if image.keterangan:
+            r_cap = p.add_run()
+            r_cap.text = image.keterangan
+            r_cap.font.name = _FONT
+            r_cap.font.size = Pt(12)
+            r_cap.font.italic = True
+            r_cap.font.color.rgb = c.muted
         if image.sumber_url:
-            teks_ket = f"{teks_ket} (Sumber: {image.sumber_url})"
-        p.text = teks_ket
-        p.font.name = _FONT
-        p.font.size = Pt(12)
-        p.font.italic = True
-        p.font.color.rgb = _MUTED
+            p_url = tf.add_paragraph() if image.keterangan else p
+            p_url.alignment = PP_ALIGN.CENTER
+            r_lbl = p_url.add_run()
+            r_lbl.text = "Sumber gambar: "
+            r_lbl.font.name = _FONT
+            r_lbl.font.size = Pt(11)
+            r_lbl.font.color.rgb = c.muted
+
+            r_link = p_url.add_run()
+            r_link.text = image.sumber_url
+            r_link.font.name = _FONT
+            r_link.font.size = Pt(11)
+            r_link.font.color.rgb = c.accent
+            r_link.hyperlink.address = image.sumber_url
 
 
 def _add_conclusion_slide(
-    prs: Any, layout: Any, kesimpulan: list[str]
+    prs: Any, layout: Any, kesimpulan: list[str], *, c: _SlideColors
 ) -> None:
     slide = prs.slides.add_slide(layout)
-    _add_header(slide, "Kesimpulan")
+    _add_header(slide, "Kesimpulan", c=c)
 
     card = slide.shapes.add_shape(
         MSO_SHAPE.ROUNDED_RECTANGLE,
@@ -418,8 +579,8 @@ def _add_conclusion_slide(
         Inches(5.0),
     )
     card.fill.solid()
-    card.fill.fore_color.rgb = _SOFT
-    card.line.color.rgb = _RULE
+    card.fill.fore_color.rgb = c.soft
+    card.line.color.rgb = c.rule
 
     tf = card.text_frame
     tf.word_wrap = True
@@ -432,16 +593,15 @@ def _add_conclusion_slide(
         p.text = f"{idx + 1}.  {poin}"
         p.font.name = _FONT
         p.font.size = Pt(18)
-        p.font.color.rgb = _INK
+        p.font.color.rgb = c.ink
         p.space_after = Pt(12)
 
 
 def _add_sources_slide(
-    prs: Any, layout: Any, sumber: list[SumberRujukan]
+    prs: Any, layout: Any, sumber: list[SumberRujukan], *, c: _SlideColors
 ) -> None:
-    """Slide daftar tautan sumber terverifikasi (clickable hyperlink)."""
     slide = prs.slides.add_slide(layout)
-    _add_header(slide, "Sumber & Referensi", subtitle="Tautan terverifikasi")
+    _add_header(slide, "Sumber & Referensi", subtitle="Tautan terverifikasi", c=c)
 
     box = slide.shapes.add_textbox(_MARGIN_X, Inches(1.55), _CONTENT_W, Inches(5.2))
     tf = box.text_frame
@@ -456,18 +616,17 @@ def _add_sources_slide(
         r_title.font.name = _FONT
         r_title.font.size = Pt(14)
         r_title.font.bold = True
-        r_title.font.color.rgb = _INK
+        r_title.font.color.rgb = c.ink
 
         r_link = p.add_run()
         r_link.text = item.url
         r_link.font.name = _FONT
         r_link.font.size = Pt(12)
-        r_link.font.color.rgb = _ACCENT
+        r_link.font.color.rgb = c.accent
         r_link.hyperlink.address = item.url
 
 
-def _add_slide_numbers(prs: Any) -> None:
-    """Tambahkan nomor halaman halus di kanan bawah mulai slide ke-2."""
+def _add_slide_numbers(prs: Any, *, c: _SlideColors) -> None:
     total = len(prs.slides)
     for number, slide in enumerate(prs.slides, start=1):
         if number == 1:
@@ -480,4 +639,4 @@ def _add_slide_numbers(prs: Any) -> None:
         p.text = f"{number} / {total}"
         p.font.name = _FONT
         p.font.size = Pt(10)
-        p.font.color.rgb = _MUTED
+        p.font.color.rgb = c.muted

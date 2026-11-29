@@ -3,22 +3,20 @@
 Modul ini TIDAK menggambar apa pun. Ia menerima spesifikasi diagram dari
 model dan mengembalikan posisi kotak serta garis dalam satuan poin. Pemisahan
 ini membuat tata letak bisa diuji tanpa membuka PDF, dan membuat penggambar
-di lapisan `render` cukup menyalin koordinat.
+di lapisan `render` (baik PDF maupun PPTX) cukup menyalin koordinat.
 
-Menggambar langsung di kanvas PDF (bukan merender SVG lalu dirasterisasi)
-dipilih karena tiga alasan: hasilnya vektor sehingga tajam saat dicetak,
-tidak memerlukan pustaka grafis sistem, dan tinggi diagram bisa dihitung
-sebelum halaman disusun sehingga pagination tidak pernah terpotong.
-
-Hanya dua bentuk yang didukung — alur dan peta pikiran — karena spesifikasi
-membatasi jumlah node dan bentuknya memang dua itu. Grafik bebas akan
-memerlukan mesin tata letak tersendiri, dan itu bukan masalah yang perlu
-dipecahkan di sini.
+Dua bentuk yang didukung:
+- **Alur (`alur`)**: tata letak bertingkat atas-ke-bawah dengan pembungkusan
+  baris otomatis agar tidak pernah meluber melewati lebar halaman.
+- **Peta pikiran (`peta_pikiran`)**: tata letak pohon horizontal kiri-ke-kanan
+  berhierarki (akar → cabang utama → sub-cabang) dengan tinggi sub-pohon
+  dihitung dari bawah ke atas, sehingga kotak TIDAK pernah saling menumpuk
+  dan garis penghubung TIDAK pernah menyilang kacau.
 """
 
 from __future__ import annotations
 
-import math
+from collections import deque
 from dataclasses import dataclass, field
 
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -30,11 +28,13 @@ _FONT_SIZE = 8.5
 _LINE_HEIGHT = 11.0
 _H_PADDING = 9.0
 _V_PADDING = 6.0
-_MIN_BOX_WIDTH = 78.0
+_MIN_BOX_WIDTH = 74.0
 _MAX_TEXT_WIDTH = 132.0
 _MAX_LINES = 3
 _ROW_GAP = 26.0
 _COL_GAP = 12.0
+_TREE_COL_GAP = 28.0
+_TREE_ROW_GAP = 10.0
 
 
 @dataclass
@@ -45,6 +45,7 @@ class Box:
     y: float
     width: float
     height: float
+    level: int = 1
 
     @property
     def center_x(self) -> float:
@@ -96,7 +97,6 @@ def wrap_label(text: str, max_width: float) -> list[str]:
         lines.append(current)
         current = word
 
-        # Kata tunggal yang lebih lebar dari kotak: potong paksa.
         while stringWidth(current, _FONT, _FONT_SIZE) > max_width and len(current) > 1:
             cut = len(current)
             while cut > 1 and stringWidth(current[:cut], _FONT, _FONT_SIZE) > max_width:
@@ -117,25 +117,27 @@ def wrap_label(text: str, max_width: float) -> list[str]:
     return lines
 
 
-def _measure(lines: list[str]) -> tuple[float, float]:
+def _measure(
+    lines: list[str], *, max_text_w: float = _MAX_TEXT_WIDTH
+) -> tuple[float, float]:
     widest = max(
         (stringWidth(line, _FONT, _FONT_SIZE) for line in lines), default=40.0
     )
     width = max(
         _MIN_BOX_WIDTH,
-        min(widest + 2 * _H_PADDING, _MAX_TEXT_WIDTH + 2 * _H_PADDING),
+        min(widest + 2 * _H_PADDING, max_text_w + 2 * _H_PADDING),
     )
     height = len(lines) * _LINE_HEIGHT + 2 * _V_PADDING
     return width, height
 
 
-def _levels(spec: DiagramSpec) -> list[list[str]]:
-    """Kelompokkan node per tingkat dengan lintasan terpanjang.
+# --------------------------------------------------------------------------- #
+# Diagram Alur (Flowchart)
+# --------------------------------------------------------------------------- #
 
-    Salah satu node selalu jadi akar: node tanpa sisi masuk. Bila seluruh
-    node membentuk lingkaran, node pertama dipakai sebagai akar agar diagram
-    tetap tampil daripada gagal.
-    """
+
+def _levels(spec: DiagramSpec) -> list[list[str]]:
+    """Kelompokkan node per tingkat dengan lintasan terpanjang."""
     order = [node.id for node in spec.nodes]
     incoming: dict[str, int] = {key: 0 for key in order}
     outgoing: dict[str, list[str]] = {key: [] for key in order}
@@ -151,7 +153,6 @@ def _levels(spec: DiagramSpec) -> list[list[str]]:
     level: dict[str, int] = {key: 0 for key in order}
     frontier = list(roots)
 
-    # Batasi iterasi: graf dengan siklus tidak boleh membuat ini berputar.
     for _ in range(len(order) + 1):
         next_frontier: list[str] = []
         changed = False
@@ -172,14 +173,39 @@ def _levels(spec: DiagramSpec) -> list[list[str]]:
     return [row for row in rows if row]
 
 
-def _node_sizes(spec: DiagramSpec) -> dict[str, tuple[list[str], float, float]]:
-    """Bungkus label dan ukur kotak untuk setiap node diagram alur."""
+def _node_sizes(
+    spec: DiagramSpec, *, max_text_w: float = _MAX_TEXT_WIDTH
+) -> dict[str, tuple[list[str], float, float]]:
     sizes: dict[str, tuple[list[str], float, float]] = {}
     for node in spec.nodes:
-        lines = wrap_label(node.label, _MAX_TEXT_WIDTH)
-        width, height = _measure(lines)
+        lines = wrap_label(node.label, max_text_w)
+        width, height = _measure(lines, max_text_w=max_text_w)
         sizes[node.id] = (lines, width, height)
     return sizes
+
+
+def _wrap_flow_row(
+    row: list[str],
+    sizes: dict[str, tuple[list[str], float, float]],
+    max_width: float,
+) -> list[list[str]]:
+    """Pecah baris flowchart yang terlalu lebar agar tidak meluber keluar halaman."""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    cur_w = 0.0
+    for key in row:
+        w = sizes[key][1]
+        added = w if not current else cur_w + _COL_GAP + w
+        if current and added > max_width:
+            chunks.append(current)
+            current = [key]
+            cur_w = w
+        else:
+            current.append(key)
+            cur_w = added
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _flow_row(
@@ -187,8 +213,9 @@ def _flow_row(
     sizes: dict[str, tuple[list[str], float, float]],
     cursor_y: float,
     max_width: float,
+    *,
+    level_idx: int,
 ) -> tuple[list[Box], float, float]:
-    """Susun satu baris: kembalikan kotak, tinggi baris, dan lebar terpakai."""
     widths = [sizes[key][1] for key in row]
     heights = [sizes[key][2] for key in row]
     row_height = max(heights)
@@ -205,6 +232,7 @@ def _flow_row(
                 y=cursor_y + (row_height - height) / 2,
                 width=width,
                 height=height,
+                level=level_idx,
             )
         )
         start_x += width + _COL_GAP
@@ -213,25 +241,41 @@ def _flow_row(
 
 
 def _add_flow_links(layout: DiagramLayout, spec: DiagramSpec) -> None:
-    """Gambar garis antar kotak sesuai sisi, dari bawah sumber ke atas tujuan."""
     for edge in spec.edges:
         source = layout.box(edge.dari)
         target = layout.box(edge.ke)
         if source is None or target is None:
             continue
+        same_row = (
+            abs(source.center_y - target.center_y)
+            < max(source.height, target.height) * 0.6
+        )
+        if same_row:
+            # Sisi mendatar dalam baris yang sama.
+            if source.center_x <= target.center_x:
+                start = (source.x + source.width, source.center_y)
+                end = (target.x, target.center_y)
+            else:
+                start = (source.x, source.center_y)
+                end = (target.x + target.width, target.center_y)
+        elif source.y < target.y:
+            start = (source.center_x, source.y + source.height)
+            end = (target.center_x, target.y)
+        else:
+            start = (source.center_x, source.y)
+            end = (target.center_x, target.y + target.height)
         layout.links.append(
             Link(
                 source=edge.dari,
                 target=edge.ke,
                 label=edge.label,
-                start=(source.center_x, source.y + source.height),
-                end=(target.center_x, target.y),
+                start=start,
+                end=end,
             )
         )
 
 
 def _layout_flow(spec: DiagramSpec, max_width: float) -> DiagramLayout:
-    """Tata letak alur: node disusun baris per baris mengikuti tingkatnya."""
     rows = _levels(spec)
     sizes = _node_sizes(spec)
 
@@ -239,16 +283,18 @@ def _layout_flow(spec: DiagramSpec, max_width: float) -> DiagramLayout:
     cursor_y = 0.0
     used_width = 0.0
 
-    for row in rows:
-        row_boxes, row_height, total = _flow_row(row, sizes, cursor_y, max_width)
-        boxes.extend(row_boxes)
-        used_width = max(used_width, total)
-        cursor_y += row_height + _ROW_GAP
+    for level_idx, row in enumerate(rows):
+        for sub_row in _wrap_flow_row(row, sizes, max_width):
+            row_boxes, row_height, total = _flow_row(
+                sub_row, sizes, cursor_y, max_width, level_idx=level_idx
+            )
+            boxes.extend(row_boxes)
+            used_width = max(used_width, total)
+            cursor_y += row_height + _ROW_GAP
 
     height = max(0.0, cursor_y - _ROW_GAP)
-
     layout = DiagramLayout(
-        width=min(max_width, used_width),
+        width=min(max_width, max(used_width, 1.0)),
         height=height,
         boxes=boxes,
         judul=spec.judul,
@@ -257,127 +303,173 @@ def _layout_flow(spec: DiagramSpec, max_width: float) -> DiagramLayout:
     return layout
 
 
-def _mindmap_ring_sizes(others: list[DiagramNode]) -> list[tuple[list[str], float, float]]:
-    """Bungkus label dan ukur kotak untuk setiap satelit peta pikiran."""
-    ring: list[tuple[list[str], float, float]] = []
-    for node in others:
-        lines = wrap_label(node.label, _MAX_TEXT_WIDTH - 20)
-        box_w, box_h = _measure(lines)
-        ring.append((lines, box_w, box_h))
-    return ring
+# --------------------------------------------------------------------------- #
+# Peta Pikiran (Mindmap) — Pohon Horizontal Kiri-ke-Kanan Tanpa Tumpuk
+# --------------------------------------------------------------------------- #
 
 
-def _ring_boxes(
-    others: list[DiagramNode],
-    ring: list[tuple[list[str], float, float]],
-    cx: float,
-    cy: float,
-    radius_x: float,
-    radius_y: float,
-) -> list[Box]:
-    """Sebar kotak satelit melingkar, mulai dari atas lalu searah jarum jam."""
-    boxes: list[Box] = []
-    for index, (node, (lines, box_w, box_h)) in enumerate(zip(others, ring, strict=True)):
-        angle = -math.pi / 2 + (2 * math.pi * index / max(1, len(others)))
-        x = cx + math.cos(angle) * radius_x - box_w / 2
-        y = cy + math.sin(angle) * radius_y - box_h / 2
-        boxes.append(
-            Box(key=node.id, lines=lines, x=x, y=y, width=box_w, height=box_h)
-        )
-    return boxes
-
-
-def _add_mindmap_links(layout: DiagramLayout, spec: DiagramSpec, center_id: str) -> None:
-    """Gambar garis dari pusat ke satelit, lalu sisi antar-satelitnya."""
-    hub = layout.box(center_id)
-    if hub is None:
-        return
+def _pick_mindmap_root(spec: DiagramSpec) -> str:
+    """Pilih akar peta pikiran: node tanpa sisi masuk dengan cabang terbanyak."""
+    order = [node.id for node in spec.nodes]
+    indeg = {k: 0 for k in order}
+    outdeg = {k: 0 for k in order}
     for edge in spec.edges:
-        side = edge.ke if edge.dari == center_id else edge.dari
-        target = layout.box(side)
-        if target is None or target.key == center_id:
-            continue
-        layout.links.append(
-            Link(
-                source=center_id,
-                target=target.key,
-                label=edge.label,
-                start=_edge_point(hub, target),
-                end=_edge_point(target, hub),
-            )
-        )
+        indeg[edge.ke] += 1
+        outdeg[edge.dari] += 1
 
-    # Sisi antar-node yang bukan dari pusat tetap digambar.
+    zero_in = [k for k in order if indeg[k] == 0]
+    if zero_in:
+        return max(zero_in, key=lambda k: outdeg[k])
+    return max(order, key=lambda k: outdeg[k])
+
+
+def _build_mindmap_tree(
+    spec: DiagramSpec, root_id: str
+) -> tuple[dict[str, list[str]], dict[str, int], dict[tuple[str, str], str]]:
+    """Bangun pohon rentang BFS yang rapi dari akar agar tidak ada siklus/tumpuk."""
+    adj: dict[str, list[str]] = {node.id: [] for node in spec.nodes}
+    edge_labels: dict[tuple[str, str], str] = {}
+
     for edge in spec.edges:
-        if edge.dari == center_id:
-            continue
-        source = layout.box(edge.dari)
-        target = layout.box(edge.ke)
-        if source is None or target is None:
-            continue
-        layout.links.append(
-            Link(
-                source=edge.dari,
-                target=edge.ke,
-                label=edge.label,
-                start=_edge_point(source, target),
-                end=_edge_point(target, source),
-            )
-        )
+        adj[edge.dari].append(edge.ke)
+        edge_labels[(edge.dari, edge.ke)] = edge.label
+        if edge.dari not in adj[edge.ke]:
+            adj[edge.ke].append(edge.dari)
+            edge_labels.setdefault((edge.ke, edge.dari), edge.label)
+
+    children: dict[str, list[str]] = {node.id: [] for node in spec.nodes}
+    depths: dict[str, int] = {root_id: 0}
+    queue: deque[str] = deque([root_id])
+
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj[cur]:
+            if nxt in depths:
+                continue
+            depths[nxt] = depths[cur] + 1
+            children[cur].append(nxt)
+            queue.append(nxt)
+
+    # Node terisolasi (tanpa edge) tetap ditempelkan ke akar agar tidak hilang.
+    for node in spec.nodes:
+        if node.id not in depths:
+            depths[node.id] = 1
+            children[root_id].append(node.id)
+
+    return children, depths, edge_labels
 
 
 def _layout_mindmap(spec: DiagramSpec, max_width: float) -> DiagramLayout:
-    """Tata letak peta pikiran: satu kotak pusat dan satelit di sekelilingnya."""
-    nodes = spec.nodes
-    center = nodes[0]
-    others = nodes[1:]
+    """Tata letak peta pikiran pohon kiri-ke-kanan yang rapi, bebas tumpang tindih."""
+    nodes_by_id: dict[str, DiagramNode] = {n.id: n for n in spec.nodes}
+    root_id = _pick_mindmap_root(spec)
+    children, depths, edge_labels = _build_mindmap_tree(spec, root_id)
 
-    center_lines = wrap_label(center.label, _MAX_TEXT_WIDTH)
-    center_w, center_h = _measure(center_lines)
-    ring = _mindmap_ring_sizes(others)
+    max_depth = max(depths.values(), default=0)
+    num_cols = max(1, max_depth + 1)
 
-    max_box_w = max((item[1] for item in ring), default=center_w)
-    max_box_h = max((item[2] for item in ring), default=center_h)
-
-    radius_x = max(max_width / 2 - max_box_w / 2 - 6, 70.0)
-    radius_y = max(96.0, 46.0 + 20.0 * len(others) + max_box_h)
-
-    width = min(max_width, 2 * radius_x + max_box_w)
-    height = 2 * radius_y + max_box_h
-    cx = width / 2
-    cy = height / 2
-
-    boxes: list[Box] = [
-        Box(
-            key=center.id,
-            lines=center_lines,
-            x=cx - center_w / 2,
-            y=cy - center_h / 2,
-            width=center_w,
-            height=center_h,
-        )
-    ]
-    boxes.extend(_ring_boxes(others, ring, cx, cy, radius_x, radius_y))
-
-    layout = DiagramLayout(width=width, height=height, boxes=boxes, judul=spec.judul)
-    _add_mindmap_links(layout, spec, center.id)
-    return layout
-
-
-def _edge_point(box: Box, target: Box) -> tuple[float, float]:
-    """Titik di tepi kotak yang menghadap kotak lain."""
-    dx = target.center_x - box.center_x
-    dy = target.center_y - box.center_y
-    if dx == 0 and dy == 0:
-        return box.center_x, box.center_y
-
-    half_w = box.width / 2
-    half_h = box.height / 2
-    scale = min(
-        half_w / abs(dx) if dx else float("inf"),
-        half_h / abs(dy) if dy else float("inf"),
+    # Bagi lebar halaman secara proporsional antar kolom kedalaman.
+    gap = min(_TREE_COL_GAP, max(14.0, (max_width * 0.14) / max(1, num_cols - 1)))
+    col_slot = max(
+        68.0, (max_width - gap * max(0, num_cols - 1)) / num_cols
     )
-    return box.center_x + dx * scale, box.center_y + dy * scale
+    max_text_w = max(46.0, col_slot - 2 * _H_PADDING)
+
+    sizes: dict[str, tuple[list[str], float, float]] = {}
+    for key, node in nodes_by_id.items():
+        lines = wrap_label(node.label, max_text_w)
+        bw, bh = _measure(lines, max_text_w=max_text_w)
+        bw = min(bw, col_slot)
+        sizes[key] = (lines, bw, bh)
+
+    # Lebar aktual per kolom agar garis tetap pendek dan proporsional.
+    col_widths = [0.0] * num_cols
+    for key, depth in depths.items():
+        col_widths[depth] = max(col_widths[depth], sizes[key][1])
+
+    col_x: list[float] = []
+    cur_x = 0.0
+    for cw in col_widths:
+        col_x.append(cur_x)
+        cur_x += cw + gap
+    total_w = max(1.0, cur_x - gap)
+
+    # Hitung tinggi sub-pohon dari daun ke akar agar setiap cabang punya ruang sendiri.
+    subtree_h: dict[str, float] = {}
+
+    def compute_height(key: str) -> float:
+        kids = children[key]
+        own_h = sizes[key][2]
+        if not kids:
+            subtree_h[key] = own_h
+            return own_h
+        kids_total = sum(compute_height(k) for k in kids) + _TREE_ROW_GAP * (
+            len(kids) - 1
+        )
+        subtree_h[key] = max(own_h, kids_total)
+        return subtree_h[key]
+
+    total_h = compute_height(root_id)
+
+    boxes: list[Box] = []
+    box_map: dict[str, Box] = {}
+
+    def place(key: str, top_y: float) -> None:
+        lines, bw, bh = sizes[key]
+        depth = depths[key]
+        span = subtree_h[key]
+        y = top_y + (span - bh) / 2
+        box = Box(
+            key=key,
+            lines=lines,
+            x=col_x[depth],
+            y=y,
+            width=bw,
+            height=bh,
+            level=depth,
+        )
+        boxes.append(box)
+        box_map[key] = box
+
+        kids = children[key]
+        if not kids:
+            return
+        kids_total = sum(subtree_h[k] for k in kids) + _TREE_ROW_GAP * (len(kids) - 1)
+        child_y = top_y + (span - kids_total) / 2
+        for kid in kids:
+            place(kid, child_y)
+            child_y += subtree_h[kid] + _TREE_ROW_GAP
+
+    place(root_id, 0.0)
+
+    # Pusatkan seluruh diagram secara horizontal di dalam max_width.
+    shift_x = max(0.0, (max_width - total_w) / 2)
+    if shift_x > 0:
+        for box in boxes:
+            box.x += shift_x
+
+    links: list[Link] = []
+    for parent_id, kids in children.items():
+        parent_box = box_map[parent_id]
+        for kid_id in kids:
+            kid_box = box_map[kid_id]
+            links.append(
+                Link(
+                    source=parent_id,
+                    target=kid_id,
+                    label=edge_labels.get((parent_id, kid_id), ""),
+                    start=(parent_box.x + parent_box.width, parent_box.center_y),
+                    end=(kid_box.x, kid_box.center_y),
+                )
+            )
+
+    return DiagramLayout(
+        width=min(max_width, total_w + shift_x * 2),
+        height=total_h,
+        boxes=boxes,
+        links=links,
+        judul=spec.judul,
+    )
 
 
 def build_layout(spec: DiagramSpec, max_width: float) -> DiagramLayout:

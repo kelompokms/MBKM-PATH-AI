@@ -62,6 +62,8 @@ class MaterialRequest:
     format_keluaran: Literal["pdf", "pptx"] = "pdf"
     # Cari sumber & gambar edukatif nyata dari internet sebagai pengayaan.
     cari_internet: bool = True
+    # Tema visual PDF/PPTX: auto (bervariasi per topik) atau nama tema tertentu.
+    tema: str = "auto"
 
 
 _NEGASI_PREFIX = (
@@ -362,6 +364,7 @@ def _build_document(
         diagrams=output.diagrams,
         ilustrasi=images,
         sumber=sumber,
+        tema=request.tema,
     )
 
 
@@ -418,6 +421,7 @@ def _build_result(
             {"judul": item.judul, "url": item.url} for item in document.sumber
         ],
         "kueri_riset": kueri_riset or [],
+        "tema": document.tema,
         "model": completion.response.model,
         "degraded": completion.degraded,
     }

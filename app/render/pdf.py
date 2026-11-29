@@ -20,6 +20,7 @@ from xml.sax.saxutils import escape
 import pymupdf
 from PIL import Image as PilImage
 from reportlab.lib import colors
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     HRFlowable,
@@ -284,43 +285,192 @@ def _question_section(pertanyaan: str) -> list:
     ]
 
 
-def _isi_section(section: MaterialSection, index: int) -> list:
+def _section_style(pal: theme.ThemePalette) -> ParagraphStyle:
+    return ParagraphStyle(
+        f"section_{pal.nama}",
+        parent=theme.SECTION,
+        textColor=pal.accent,
+    )
+
+
+def _material_header_block(
+    judul: str,
+    subjudul: str | None,
+    pal: theme.ThemePalette,
+    story: list,
+) -> None:
+    """Variasikan kepala PDF materi sesuai gaya tema agar tidak membosankan."""
+    if pal.header_style == "banner":
+        title_s = ParagraphStyle(
+            "banner_title", parent=theme.TITLE, textColor=theme.WHITE, spaceAfter=4
+        )
+        sub_s = ParagraphStyle(
+            "banner_sub", parent=theme.SUBTITLE, textColor=pal.accent_soft
+        )
+        rows = [[Paragraph(_esc(judul), title_s)]]
+        if subjudul:
+            rows.append([Paragraph(_esc(subjudul), sub_s)])
+        card = Table(rows, colWidths=[theme.CONTENT_WIDTH])
+        card.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), pal.accent_dark),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 16),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 16),
+                    ("TOPPADDING", (0, 0), (0, 0), 14),
+                    ("BOTTOMPADDING", (0, -1), (-1, -1), 14),
+                ]
+            )
+        )
+        story.extend([card, Spacer(1, 12)])
+        return
+
+    if pal.header_style == "stripe":
+        title_s = ParagraphStyle(
+            "stripe_title", parent=theme.TITLE, textColor=pal.accent_dark, spaceAfter=4
+        )
+        rows = [[Paragraph(_esc(judul), title_s)]]
+        if subjudul:
+            rows.append([Paragraph(_esc(subjudul), theme.SUBTITLE)])
+        card = Table(rows, colWidths=[theme.CONTENT_WIDTH])
+        card.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), pal.soft),
+                    ("LINEBEFORE", (0, 0), (0, -1), 4.5, pal.accent),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+                    ("TOPPADDING", (0, 0), (0, 0), 10),
+                    ("BOTTOMPADDING", (0, -1), (-1, -1), 10),
+                ]
+            )
+        )
+        story.extend([card, Spacer(1, 12)])
+        return
+
+    if pal.header_style in {"editorial", "split"}:
+        badge_s = ParagraphStyle(
+            "ed_badge",
+            parent=theme.SMALL,
+            fontName=theme.FONT_BOLD,
+            textColor=pal.accent,
+            spaceAfter=4,
+        )
+        story.append(
+            HRFlowable(
+                width="100%", thickness=2.2, color=pal.accent, spaceAfter=8
+            )
+        )
+        story.append(Paragraph(_esc(f"MATERI AJAR · {pal.nama.upper()}"), badge_s))
+        story.append(_p(judul, theme.TITLE))
+        if subjudul:
+            story.append(_p(subjudul, theme.SUBTITLE))
+        story.append(
+            HRFlowable(
+                width="36%",
+                thickness=1.2,
+                color=pal.rule,
+                hAlign="LEFT",
+                spaceBefore=6,
+                spaceAfter=12,
+            )
+        )
+        return
+
+    _title_block(judul, subjudul, story)
+
+
+def _themed_table_style(pal: theme.ThemePalette) -> TableStyle:
+    return TableStyle(
+        [
+            ("BACKGROUND", (0, 0), (-1, 0), pal.accent),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ALIGN", (0, 0), (-1, 0), "LEFT"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LINEBELOW", (0, 0), (-1, -2), 0.4, pal.rule),
+            ("LINEBELOW", (0, -1), (-1, -1), 0.8, pal.rule),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, pal.soft]),
+        ]
+    )
+
+
+def _spec_table_themed(spec: TableSpec, pal: theme.ThemePalette) -> list:
+    parts: list = [Spacer(1, 6)]
+    if spec.judul:
+        parts.append(_p(spec.judul, theme.SMALL))
+        parts.append(Spacer(1, 3))
+    header = _table_header(spec.kolom, set())
+    body = _table_body(spec.baris, set(), set())
+    widths = _column_widths(spec.kolom, None)
+    table = Table([header, *body], colWidths=widths, repeatRows=1)
+    table.setStyle(_themed_table_style(pal))
+    parts.append(table)
+    parts.append(Spacer(1, 8))
+    return parts
+
+
+def _isi_section(
+    section: MaterialSection,
+    index: int,
+    pal: theme.ThemePalette | None = None,
+) -> list:
     """Satu bagian isi: judul bernomor, paragraf, poin, semua tabel, lalu jeda."""
-    block: list = [_p(f"{index}. {section.judul}", theme.BODY)]
+    active_pal = pal or theme.PALETTES["samudra"]
+    sub_head = ParagraphStyle(
+        f"sub_{active_pal.nama}",
+        parent=theme.BODY,
+        fontName=theme.FONT_BOLD,
+        fontSize=11,
+        textColor=active_pal.accent_dark,
+        spaceBefore=8,
+        spaceAfter=4,
+    )
+    block: list = [Paragraph(_esc(f"{index}. {section.judul}"), sub_head)]
     for paragraph in section.paragraf:
         block.append(_p(paragraph, theme.BODY))
     for point in section.poin:
         block.append(Paragraph(_esc(point), theme.BULLET, bulletText="•"))
     for tbl in section.semua_tabel():
-        block.extend(_spec_table(tbl))
+        block.extend(_spec_table_themed(tbl, active_pal))
     block.append(Spacer(1, 4))
     return block
 
 
-def _diagram_block(diagram: DiagramSpec) -> list:
+def _diagram_block(
+    diagram: DiagramSpec, pal: theme.ThemePalette | None = None
+) -> list:
     """Blok diagram; kosong bila tata letaknya tidak menghasilkan kotak."""
     layout = build_layout(diagram, theme.CONTENT_WIDTH)
     if not layout.boxes:
         return []
-    block = [_p("Diagram", theme.SMALL), Spacer(1, 4)]
+    jenis_lbl = "Peta Pikiran" if diagram.jenis == "peta_pikiran" else "Diagram Alur"
+    block = [_p(jenis_lbl, theme.SMALL), Spacer(1, 4)]
     if diagram.judul:
         block.append(_p(diagram.judul, theme.CAPTION))
-    block.append(DiagramFlowable(layout))
+    block.append(DiagramFlowable(layout, palette=pal))
     return [KeepTogether(block), Spacer(1, 10)]
 
 
-def _ilustrasi_block(image: IllustrationImage) -> list:
-    """Blok ilustrasi: gambar beserta keterangan dan tautan sumber bila ada."""
+def _ilustrasi_block(
+    image: IllustrationImage, pal: theme.ThemePalette | None = None
+) -> list:
+    """Blok ilustrasi: gambar, keterangan, dan tautan sumber eksplisit bila dari web."""
     flowable = _image_flowable(image.image, theme.CONTENT_WIDTH)
     if flowable is None:
         return []
+    active_pal = pal or theme.PALETTES["samudra"]
     block: list = [flowable]
     caption = image.keterangan or image.judul
-    if caption and image.sumber_url:
-        url = _esc(image.sumber_url, attr=True)
+    if image.sumber_url:
+        url_attr = _esc(image.sumber_url, attr=True)
+        url_text = _esc(image.sumber_url)
+        head = f"{_esc(caption)}<br/>" if caption else ""
         markup = (
-            f'{_esc(caption)} — '
-            f'<a href="{url}" color="#2B5F8C"><u>Sumber Gambar</u></a>'
+            f"{head}Sumber gambar: "
+            f'<a href="{url_attr}" color="{active_pal.accent_hex}"><u>{url_text}</u></a>'
         )
         block.append(Paragraph(markup, theme.CAPTION))
     elif caption:
@@ -328,50 +478,90 @@ def _ilustrasi_block(image: IllustrationImage) -> list:
     return [KeepTogether(block)]
 
 
-def _kesimpulan_block(kesimpulan: list[str]) -> list:
+def _kesimpulan_block(
+    kesimpulan: list[str], pal: theme.ThemePalette | None = None
+) -> list:
     """Judul Kesimpulan beserta poin-poin penutupnya."""
-    block: list = [_p("Kesimpulan", theme.SECTION)]
+    sec_style = _section_style(pal) if pal else theme.SECTION
+    block: list = [Paragraph("Kesimpulan", sec_style)]
     for point in kesimpulan:
         block.append(Paragraph(_esc(point), theme.BULLET, bulletText="•"))
     return block
 
 
-def _sumber_block(sumber: list[SumberRujukan]) -> list:
+def _sumber_block(
+    sumber: list[SumberRujukan], pal: theme.ThemePalette | None = None
+) -> list:
     """Daftar tautan sumber nyata & terverifikasi di bagian akhir materi."""
     if not sumber:
         return []
-    block: list = [Spacer(1, 8), _p("Sumber & Referensi", theme.SECTION)]
+    active_pal = pal or theme.PALETTES["samudra"]
+    block: list = [
+        Spacer(1, 8),
+        Paragraph("Sumber &amp; Referensi", _section_style(active_pal)),
+    ]
     for item in sumber:
         judul = _esc(item.judul)
         url_attr = _esc(item.url, attr=True)
         url_text = _esc(item.url)
-        markup = f'{judul}<br/><a href="{url_attr}" color="#2B5F8C"><u>{url_text}</u></a>'
+        markup = (
+            f'{judul}<br/><a href="{url_attr}" '
+            f'color="{active_pal.accent_hex}"><u>{url_text}</u></a>'
+        )
         block.append(Paragraph(markup, theme.BULLET, bulletText="•"))
     return block
 
 
+def _interleave_visuals(
+    section_count: int,
+    diagrams: list[DiagramSpec],
+    illustrations: list[IllustrationImage],
+) -> dict[int, list[tuple[str, object]]]:
+    """Sebar diagram & ilustrasi secara alami ke tiap bagian agar tidak generik."""
+    buckets: dict[int, list[tuple[str, object]]] = {
+        i: [] for i in range(max(1, section_count))
+    }
+    combined: list[tuple[str, object]] = []
+    # Selang-seling ilustrasi & diagram supaya ritme visual terasa dinamis.
+    max_len = max(len(illustrations), len(diagrams))
+    for i in range(max_len):
+        if i < len(illustrations):
+            combined.append(("ilustrasi", illustrations[i]))
+        if i < len(diagrams):
+            combined.append(("diagram", diagrams[i]))
+
+    for idx, item in enumerate(combined):
+        target_section = idx % max(1, section_count)
+        buckets[target_section].append(item)
+    return buckets
+
+
 def build_material_pdf(document: MaterialDocument) -> bytes:
-    """PDF materi: Kepala, Isi, Kesimpulan, dan Sumber Referensi."""
+    """PDF materi dengan tema bervariasi, visual terselip, dan sumber valid."""
     buffer = io.BytesIO()
     story: list = []
+    pal = theme.pick_palette(document.tema, seed_text=document.judul)
 
-    _title_block(document.judul, document.deskripsi_singkat, story)
+    _material_header_block(document.judul, document.deskripsi_singkat, pal, story)
 
     if document.pertanyaan:
         story.extend(_question_section(document.pertanyaan))
 
-    story.append(_p("Isi", theme.SECTION))
+    visual_buckets = _interleave_visuals(
+        len(document.isi), document.semua_diagram(), document.ilustrasi
+    )
+
+    story.append(Paragraph("Isi Materi", _section_style(pal)))
     for index, section in enumerate(document.isi, start=1):
-        story.extend(_isi_section(section, index))
+        story.extend(_isi_section(section, index, pal))
+        for kind, payload in visual_buckets.get(index - 1, []):
+            if kind == "diagram":
+                story.extend(_diagram_block(payload, pal))  # type: ignore[arg-type]
+            else:
+                story.extend(_ilustrasi_block(payload, pal))  # type: ignore[arg-type]
 
-    for diag in document.semua_diagram():
-        story.extend(_diagram_block(diag))
-
-    for image in document.ilustrasi:
-        story.extend(_ilustrasi_block(image))
-
-    story.extend(_kesimpulan_block(document.kesimpulan))
-    story.extend(_sumber_block(document.sumber))
+    story.extend(_kesimpulan_block(document.kesimpulan, pal))
+    story.extend(_sumber_block(document.sumber, pal))
 
     template = _doc_template(buffer)
     template.build(

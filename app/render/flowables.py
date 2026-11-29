@@ -18,9 +18,14 @@ _ARROW_WIDTH = 3.2
 class DiagramFlowable(Flowable):
     """Menggambar tata letak diagram yang sudah dihitung sebelumnya."""
 
-    def __init__(self, layout: DiagramLayout) -> None:
+    def __init__(
+        self,
+        layout: DiagramLayout,
+        palette: theme.ThemePalette | None = None,
+    ) -> None:
         super().__init__()
         self.layout = layout
+        self.palette = palette or theme.PALETTES["samudra"]
         self.width = max(1.0, layout.width)
         self.height = max(1.0, layout.height) + 2
 
@@ -41,33 +46,63 @@ class DiagramFlowable(Flowable):
         return self.height - y - height
 
     def _draw_boxes(self, canvas: pdfcanvas.Canvas) -> None:
+        pal = self.palette
         for box in self.layout.boxes:
             y = self._flip(box.y, box.height)
-            canvas.setFillColor(theme.ACCENT_SOFT)
-            canvas.setStrokeColor(theme.ACCENT)
-            canvas.setLineWidth(0.9)
+            if box.level == 0:
+                fill_color = pal.accent
+                stroke_color = pal.accent_dark
+                text_color = theme.WHITE
+                font_name = theme.FONT_BOLD
+            elif box.level == 1:
+                fill_color = pal.accent_soft
+                stroke_color = pal.accent
+                text_color = pal.ink
+                font_name = theme.FONT_BOLD
+            else:
+                fill_color = pal.soft
+                stroke_color = pal.rule
+                text_color = pal.ink
+                font_name = theme.FONT
+
+            canvas.setFillColor(fill_color)
+            canvas.setStrokeColor(stroke_color)
+            canvas.setLineWidth(1.0 if box.level <= 1 else 0.7)
             canvas.roundRect(box.x, y, box.width, box.height, 5, stroke=1, fill=1)
 
-            canvas.setFillColor(theme.INK)
-            canvas.setFont(theme.FONT, 8.5)
+            canvas.setFillColor(text_color)
+            canvas.setFont(font_name, 8.5)
             text_y = y + box.height / 2 + (len(box.lines) * 11.0) / 2 - 8.8
             for line in box.lines:
                 canvas.drawCentredString(box.center_x, text_y, line)
                 text_y -= 11.0
 
     def _draw_links(self, canvas: pdfcanvas.Canvas) -> None:
-        canvas.setStrokeColor(theme.MUTED)
-        canvas.setLineWidth(0.8)
-        canvas.setFillColor(theme.MUTED)
+        pal = self.palette
+        canvas.setStrokeColor(pal.muted)
+        canvas.setLineWidth(0.9)
+        canvas.setFillColor(pal.muted)
 
         for link in self.layout.links:
             sx, sy = link.start
             ex, ey = link.end
-            canvas.line(sx, self._flip(sy), ex, self._flip(ey))
+            fsy = self._flip(sy)
+            fey = self._flip(ey)
 
-            angle = math.atan2(self._flip(ey) - self._flip(sy), ex - sx)
+            # Kurva halus untuk peta pikiran horizontal, garis lurus untuk alur.
+            if abs(ex - sx) > 12 and abs(ey - sy) > 4:
+                mid_x = (sx + ex) / 2
+                curve = canvas.beginPath()
+                curve.moveTo(sx, fsy)
+                curve.curveTo(mid_x, fsy, mid_x, fey, ex, fey)
+                canvas.drawPath(curve, stroke=1, fill=0)
+                angle = 0.0 if ex >= sx else math.pi
+            else:
+                canvas.line(sx, fsy, ex, fey)
+                angle = math.atan2(fey - fsy, ex - sx)
+
             canvas.saveState()
-            canvas.translate(ex, self._flip(ey))
+            canvas.translate(ex, fey)
             canvas.rotate(math.degrees(angle))
             path = canvas.beginPath()
             path.moveTo(0, 0)
@@ -79,9 +114,8 @@ class DiagramFlowable(Flowable):
 
             if link.label:
                 canvas.setFont(theme.FONT, 7)
-                canvas.setFillColor(theme.MUTED)
                 mid_x = (sx + ex) / 2
-                mid_y = self._flip((sy + ey) / 2)
+                mid_y = (fsy + fey) / 2
                 label_width = canvas.stringWidth(link.label, theme.FONT, 7)
                 canvas.setFillColor(theme.WHITE)
                 canvas.rect(
@@ -92,7 +126,7 @@ class DiagramFlowable(Flowable):
                     stroke=0,
                     fill=1,
                 )
-                canvas.setFillColor(theme.MUTED)
+                canvas.setFillColor(pal.muted)
                 canvas.drawCentredString(mid_x, mid_y, link.label)
 
 

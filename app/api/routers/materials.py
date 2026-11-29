@@ -131,6 +131,15 @@ async def explain_material(
         default=True,
         description="Cari referensi & gambar edukatif nyata dari internet (bawaan: true)",
     ),
+    tema: Literal[
+        "auto", "samudra", "rimba", "terakota", "violet", "minimalis"
+    ] = Form(
+        default="auto",
+        description=(
+            "Tema desain PDF: auto (otomatis bervariasi sesuai topik), samudra, "
+            "rimba, terakota, violet, atau minimalis"
+        ),
+    ),
     gunakan_model_gratis: bool = Form(
         default=False,
         description="Toggle: true untuk memakai model gratis, false untuk token berbayar",
@@ -156,6 +165,7 @@ async def explain_material(
         ilustrasi=ilustrasi,
         kombinasi=kombinasi,
         cari_internet=cari_internet,
+        tema=tema,
     )
 
     return await _start(
@@ -197,6 +207,15 @@ async def generate_material(
         default=True,
         description="Cari referensi & gambar edukatif nyata dari internet (bawaan: true)",
     ),
+    tema: Literal[
+        "auto", "samudra", "rimba", "terakota", "violet", "minimalis"
+    ] = Form(
+        default="auto",
+        description=(
+            "Tema desain PDF/PPTX: auto (otomatis bervariasi sesuai topik), "
+            "samudra, rimba, terakota, violet, atau minimalis"
+        ),
+    ),
     gunakan_model_gratis: bool = Form(
         default=False,
         description="Toggle: true untuk memakai model gratis, false untuk token berbayar",
@@ -217,6 +236,7 @@ async def generate_material(
         kombinasi=kombinasi,
         format_keluaran=format_keluaran,
         cari_internet=cari_internet,
+        tema=tema,
     )
 
     return await _start(

@@ -522,65 +522,67 @@ async def search_web_image(
     keywords = _extract_image_keywords(query)
     if not keywords:
         return None
-    search_q = " ".join(keywords[:4])
+    base_q = " ".join(keywords[:4])
+    candidate_queries = [f"{base_q} diagram", base_q]
 
     timeout = httpx.Timeout(settings.web_search_timeout, connect=4.0)
     try:
         async with httpx.AsyncClient(
             headers={"User-Agent": _USER_AGENT}, timeout=timeout
         ) as client:
-            resp = await client.get(
-                "https://api.openverse.org/v1/images/",
-                params={
-                    "q": search_q,
-                    "page_size": 8,
-                    "mature": "false",
-                    "aspect_ratio": "wide,square",
-                    "size": "medium,large",
-                },
-            )
-            if resp.status_code != 200:
-                return None
-            results = resp.json().get("results") or []
-
-            for item in results:
-                if not isinstance(item, dict):
-                    continue
-                source_name = str(item.get("source") or "").lower()
-                if "wikimedia" in source_name or "wikipedia" in source_name:
-                    continue
-
-                img_url = str(item.get("url") or "").strip()
-                landing_url = str(
-                    item.get("foreign_landing_url") or img_url
-                ).strip()
-                if (
-                    not img_url.startswith(("https://", "http://"))
-                    or _is_blocked_url(img_url)
-                    or _is_blocked_url(landing_url)
-                ):
-                    continue
-                if img_url.lower().endswith(".svg"):
-                    continue
-                if not _openverse_is_relevant(keywords, item):
-                    continue
-
-                img_resp = await client.get(img_url, follow_redirects=True)
-                if img_resp.status_code != 200:
-                    continue
-                normalized = await asyncio.to_thread(
-                    _validate_and_normalize_image, img_resp.content
+            for search_q in candidate_queries:
+                resp = await client.get(
+                    "https://api.openverse.org/v1/images/",
+                    params={
+                        "q": search_q,
+                        "page_size": 8,
+                        "mature": "false",
+                        "aspect_ratio": "wide,square",
+                        "size": "medium,large",
+                    },
                 )
-                if not normalized:
+                if resp.status_code != 200:
                     continue
+                results = resp.json().get("results") or []
 
-                raw_title = _clean_text(str(item.get("title") or ""))
-                return WebImage(
-                    judul=judul or raw_title or search_q,
-                    keterangan=keterangan or f"Ilustrasi: {judul or raw_title}",
-                    url=landing_url,
-                    image=normalized,
-                )
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    source_name = str(item.get("source") or "").lower()
+                    if "wikimedia" in source_name or "wikipedia" in source_name:
+                        continue
+
+                    img_url = str(item.get("url") or "").strip()
+                    landing_url = str(
+                        item.get("foreign_landing_url") or img_url
+                    ).strip()
+                    if (
+                        not img_url.startswith(("https://", "http://"))
+                        or _is_blocked_url(img_url)
+                        or _is_blocked_url(landing_url)
+                    ):
+                        continue
+                    if img_url.lower().endswith(".svg"):
+                        continue
+                    if not _openverse_is_relevant(keywords, item):
+                        continue
+
+                    img_resp = await client.get(img_url, follow_redirects=True)
+                    if img_resp.status_code != 200:
+                        continue
+                    normalized = await asyncio.to_thread(
+                        _validate_and_normalize_image, img_resp.content
+                    )
+                    if not normalized:
+                        continue
+
+                    raw_title = _clean_text(str(item.get("title") or ""))
+                    return WebImage(
+                        judul=judul or raw_title or base_q,
+                        keterangan=keterangan or f"Ilustrasi: {judul or raw_title}",
+                        url=landing_url,
+                        image=normalized,
+                    )
     except Exception as exc:
         logger.debug("Pencarian gambar Openverse gagal", error=str(exc)[:120])
 

@@ -49,6 +49,7 @@ class MaterialDocument:
     diagrams: list[DiagramSpec] = field(default_factory=list)
     ilustrasi: list[IllustrationImage] = field(default_factory=list)
     sumber: list[SumberRujukan] = field(default_factory=list)
+    tema: str = "auto"
 
     def semua_diagram(self) -> list[DiagramSpec]:
         hasil: list[DiagramSpec] = []
