@@ -15,6 +15,7 @@ diam-diam menaruh nilai di baris yang salah begitu ada baris disisipkan.
 from __future__ import annotations
 
 import io
+import re
 from copy import copy
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from app.domain.documents import RekapKoreksi, RekapPlagiasi
+
+# Karakter kontrol ilegal di XML Excel yang sering muncul dari hasil OCR.
+_ILLEGAL_EXCEL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 TEMPLATE_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "template-rekap-koreksi.xlsx"
@@ -276,7 +280,8 @@ def _tulis_baris(
             _salin_gaya(lembar, sumber=contoh, sasaran=sasaran, sampai=kolom_terakhir)
 
         for kolom, nilai in enumerate(isi[:kolom_terakhir], start=1):
-            lembar.cell(row=sasaran, column=kolom).value = nilai
+            bersih = _ILLEGAL_EXCEL_RE.sub("", nilai) if isinstance(nilai, str) else nilai
+            lembar.cell(row=sasaran, column=kolom).value = bersih
 
 
 def _pastikan_kolom_file(lembar: Worksheet) -> None:

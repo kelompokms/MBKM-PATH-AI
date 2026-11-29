@@ -368,6 +368,7 @@ def find_matched_spans(
                 spans
                 and spans[-1].partner_index == partner_idx
                 and start - spans[-1].end <= 12
+                and "\n\n" not in texts[i][spans[-1].end : start]
             ):
                 prev = spans[-1]
                 spans[-1] = MatchedSpan(

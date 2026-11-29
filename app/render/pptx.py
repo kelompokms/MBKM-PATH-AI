@@ -308,7 +308,8 @@ def _add_diagram_slide(prs: Any, layout: Any, diagram: DiagramSpec) -> None:
     gap_x = Inches(0.35)
     gap_y = Inches(0.35)
     box_w = (_CONTENT_W - gap_x * (cols - 1)) / cols
-    box_h = min(Inches(1.15), (Inches(3.8) - gap_y * max(0, rows - 1)) / max(1, rows))
+    avail_h = (Inches(3.8) - gap_y * max(0, rows - 1)) / max(1, rows)
+    box_h = max(Inches(0.45), min(Inches(1.15), avail_h))
 
     label_by_id = {node.id: node.label for node in nodes}
 

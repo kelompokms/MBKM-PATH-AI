@@ -126,8 +126,10 @@ def test_sorotan_menemukan_bagian_mirip_dan_menghasilkan_pdf() -> None:
     from app.render.pdf import build_plagiarism_evidence_pdf
 
     texts = [
-        "Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari.",
-        "Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari dan air.",
+        "1. Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari.\n\n"
+        "2. Faktor utama yang memengaruhi laju fotosintesis adalah intensitas cahaya matahari dan ketersediaan air.",
+        "1. Fotosintesis adalah proses tumbuhan hijau membuat makanannya sendiri berupa glukosa dengan bantuan cahaya matahari dan air.\n\n"
+        "2. Faktor utama yang memengaruhi laju fotosintesis adalah intensitas cahaya matahari dan ketersediaan air.",
         "Kerajaan Majapahit berdiri di Jawa Timur pada akhir abad ketiga belas.",
     ]
     pairs = build_pairs(texts, shingle_size=5)

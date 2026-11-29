@@ -14,6 +14,7 @@ terpotong di tengah.
 from __future__ import annotations
 
 import io
+import re
 from xml.sax.saxutils import escape
 
 import pymupdf
@@ -54,10 +55,20 @@ from app.render import theme
 from app.render.flowables import DiagramFlowable, NumberedCanvas, footer_label
 
 _MAX_IMAGE_HEIGHT = 210.0
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_PARA_BREAK_RE = re.compile(r"(?:\r?\n){2,}")
+
+
+def _esc(text: object, *, attr: bool = False) -> str:
+    """Bersihkan karakter kontrol XML ilegal lalu escape untuk ReportLab."""
+    cleaned = _ILLEGAL_XML_RE.sub("", str(text or ""))
+    if attr:
+        return escape(cleaned, {'"': "&quot;"})
+    return escape(cleaned)
 
 
 def _p(text: str, style=theme.BODY) -> Paragraph:
-    return Paragraph(escape(str(text or "")), style)
+    return Paragraph(_esc(text), style)
 
 
 def _canvas_factory(label: str, title: str):
@@ -306,9 +317,9 @@ def _ilustrasi_block(image: IllustrationImage) -> list:
     block: list = [flowable]
     caption = image.keterangan or image.judul
     if caption and image.sumber_url:
-        url = escape(image.sumber_url)
+        url = _esc(image.sumber_url, attr=True)
         markup = (
-            f'{escape(caption)} — '
+            f'{_esc(caption)} — '
             f'<a href="{url}" color="#2B5F8C"><u>Sumber Gambar</u></a>'
         )
         block.append(Paragraph(markup, theme.CAPTION))
@@ -321,7 +332,7 @@ def _kesimpulan_block(kesimpulan: list[str]) -> list:
     """Judul Kesimpulan beserta poin-poin penutupnya."""
     block: list = [_p("Kesimpulan", theme.SECTION)]
     for point in kesimpulan:
-        block.append(Paragraph(escape(point), theme.BULLET, bulletText="•"))
+        block.append(Paragraph(_esc(point), theme.BULLET, bulletText="•"))
     return block
 
 
@@ -331,9 +342,10 @@ def _sumber_block(sumber: list[SumberRujukan]) -> list:
         return []
     block: list = [Spacer(1, 8), _p("Sumber & Referensi", theme.SECTION)]
     for item in sumber:
-        judul = escape(item.judul)
-        url = escape(item.url)
-        markup = f'{judul}<br/><a href="{url}" color="#2B5F8C"><u>{url}</u></a>'
+        judul = _esc(item.judul)
+        url_attr = _esc(item.url, attr=True)
+        url_text = _esc(item.url)
+        markup = f'{judul}<br/><a href="{url_attr}" color="#2B5F8C"><u>{url_text}</u></a>'
         block.append(Paragraph(markup, theme.BULLET, bulletText="•"))
     return block
 
@@ -545,42 +557,69 @@ def build_review_pdf(document: ReviewDocument) -> bytes:
     return buffer.getvalue()
 
 
+def _split_paragraphs_with_offsets(text: str) -> list[tuple[int, int]]:
+    """Pecah teks pada baris kosong (`\\n\\n` atau `\\r\\n\\r\\n`) menjaga offset asli."""
+    ranges: list[tuple[int, int]] = []
+    pos = 0
+    for match in _PARA_BREAK_RE.finditer(text):
+        end = match.start()
+        if text[pos:end].strip():
+            ranges.append((pos, end))
+        pos = match.end()
+    if pos < len(text) and text[pos:].strip():
+        ranges.append((pos, len(text)))
+    return ranges
+
+
 def _highlight_markup(
     text: str, highlights: list[PlagiarismHighlight]
 ) -> list[str]:
-    """Ubah teks asli + daftar sorotan menjadi daftar paragraf XML ReportLab."""
-    ordered = sorted(highlights, key=lambda item: (item.start, item.end))
-    # Bangun segmen per rentang karakter agar tidak memotong tag XML.
-    parts: list[str] = []
-    cursor = 0
+    """Ubah teks asli + daftar sorotan menjadi daftar paragraf XML ReportLab.
 
-    for nomor, item in enumerate(ordered, start=1):
-        start = max(cursor, min(item.start, len(text)))
-        end = max(start, min(item.end, len(text)))
-        if start > cursor:
-            parts.append(escape(text[cursor:start]))
-        if end > start:
-            bg = "#FFCDD2" if item.persentase >= 75.0 else "#FFF59D"
-            fg = "#B71C1C" if item.persentase >= 75.0 else "#E65100"
-            snippet = escape(text[start:end])
-            tag = escape(
-                f"[#{nomor} Mirip: {item.mitra_nama} ({item.persentase:.2f}%)]"
-            )
-            parts.append(
-                f'<font backColor="{bg}">{snippet}</font> '
-                f'<b><font color="{fg}" size="8">{tag}</font></b>'
-            )
-        cursor = end
+    Setiap paragraf dibangun secara mandiri dengan rentang sorotan dipotong ke
+    batas paragraf tersebut agar tag `<font>` tidak pernah terbelah melintasi
+    batas paragraf.
+    """
+    ordered = list(
+        enumerate(sorted(highlights, key=lambda item: (item.start, item.end)), start=1)
+    )
+    para_ranges = _split_paragraphs_with_offsets(text)
+    if not para_ranges:
+        return [_esc("(Jawaban kosong)")]
 
-    if cursor < len(text):
-        parts.append(escape(text[cursor:]))
+    blocks: list[str] = []
+    for p_start, p_end in para_ranges:
+        parts: list[str] = []
+        cursor = p_start
 
-    full = "".join(parts)
-    # Pecah per baris kosong agar dokumen panjang tetap terbagi mulus antar halaman.
-    blocks = [blk.strip() for blk in full.split("\n\n") if blk.strip()]
-    if not blocks:
-        return [escape("(Jawaban kosong)")]
-    return [blk.replace("\n", "<br/>") for blk in blocks]
+        for nomor, item in ordered:
+            if item.end <= p_start or item.start >= p_end:
+                continue
+            start = max(cursor, max(item.start, p_start))
+            end = max(start, min(item.end, p_end))
+            if start > cursor:
+                parts.append(_esc(text[cursor:start]))
+            if end > start:
+                bg = "#FFCDD2" if item.persentase >= 75.0 else "#FFF59D"
+                fg = "#B71C1C" if item.persentase >= 75.0 else "#E65100"
+                snippet = _esc(text[start:end])
+                tag = _esc(
+                    f"[#{nomor} Mirip: {item.mitra_nama} ({item.persentase:.2f}%)]"
+                )
+                parts.append(
+                    f'<font backColor="{bg}">{snippet}</font> '
+                    f'<b><font color="{fg}" size="8">{tag}</font></b>'
+                )
+            cursor = end
+
+        if cursor < p_end:
+            parts.append(_esc(text[cursor:p_end]))
+
+        rendered = "".join(parts).strip().replace("\r\n", "\n").replace("\n", "<br/>")
+        if rendered:
+            blocks.append(rendered)
+
+    return blocks or [_esc("(Jawaban kosong)")]
 
 
 def _sorotan_table(
@@ -699,37 +738,48 @@ def _ai_highlight_markup(
     text: str, highlights: list[AiUsageHighlight]
 ) -> list[str]:
     """Ubah teks asli + sorotan indikasi AI menjadi daftar paragraf XML ReportLab."""
-    ordered = sorted(highlights, key=lambda item: (item.start, item.end))
-    parts: list[str] = []
-    cursor = 0
+    ordered = list(
+        enumerate(sorted(highlights, key=lambda item: (item.start, item.end)), start=1)
+    )
+    para_ranges = _split_paragraphs_with_offsets(text)
+    if not para_ranges:
+        return [_esc("(Jawaban kosong)")]
 
-    for nomor, item in enumerate(ordered, start=1):
-        start = max(cursor, min(item.start, len(text)))
-        end = max(start, min(item.end, len(text)))
-        if start > cursor:
-            parts.append(escape(text[cursor:start]))
-        if end > start:
-            is_high = item.tingkat == "Tinggi"
-            bg = "#FFCDD2" if is_high else "#FFF59D"
-            fg = "#B71C1C" if is_high else "#E65100"
-            snippet = escape(text[start:end])
-            tag = escape(
-                f"[#{nomor} Indikasi AI {item.tingkat} ({item.skor:.0f}%) — {item.alasan}]"
-            )
-            parts.append(
-                f'<font backColor="{bg}">{snippet}</font> '
-                f'<b><font color="{fg}" size="8">{tag}</font></b>'
-            )
-        cursor = end
+    blocks: list[str] = []
+    for p_start, p_end in para_ranges:
+        parts: list[str] = []
+        cursor = p_start
 
-    if cursor < len(text):
-        parts.append(escape(text[cursor:]))
+        for nomor, item in ordered:
+            if item.end <= p_start or item.start >= p_end:
+                continue
+            start = max(cursor, max(item.start, p_start))
+            end = max(start, min(item.end, p_end))
+            if start > cursor:
+                parts.append(_esc(text[cursor:start]))
+            if end > start:
+                is_high = item.tingkat == "Tinggi"
+                bg = "#FFCDD2" if is_high else "#FFF59D"
+                fg = "#B71C1C" if is_high else "#E65100"
+                snippet = _esc(text[start:end])
+                tag = _esc(
+                    f"[#{nomor} Indikasi AI {item.tingkat} "
+                    f"({item.skor:.0f}%) — {item.alasan}]"
+                )
+                parts.append(
+                    f'<font backColor="{bg}">{snippet}</font> '
+                    f'<b><font color="{fg}" size="8">{tag}</font></b>'
+                )
+            cursor = end
 
-    full = "".join(parts)
-    blocks = [blk.strip() for blk in full.split("\n\n") if blk.strip()]
-    if not blocks:
-        return [escape("(Jawaban kosong)")]
-    return [blk.replace("\n", "<br/>") for blk in blocks]
+        if cursor < p_end:
+            parts.append(_esc(text[cursor:p_end]))
+
+        rendered = "".join(parts).strip().replace("\r\n", "\n").replace("\n", "<br/>")
+        if rendered:
+            blocks.append(rendered)
+
+    return blocks or [_esc("(Jawaban kosong)")]
 
 
 def _ai_sorotan_table(
